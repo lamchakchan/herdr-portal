@@ -229,8 +229,16 @@ matched by directory, and `list` reports only the `pane_id` that `add` saved.
 null for a port that isn't saved. Asking `add` for a forward that is already active
 returns it unchanged.
 
-`process` is the bare command name listening on the remote port, never its
-arguments or path; null when unknown. `scan` reads it live. `list` doesn't reach
+`process` names the program listening on the remote port the way a person
+knows it: an interpreter (python, node, ruby, perl, java, bun, deno) by its
+script or module (`python3 -m uvicorn` is `uvicorn`, `node …/vite.js` is
+`vite.js`), and a process whose kernel name isn't its program's, such as a
+thread a runtime renamed `MainThread`, by the program's file name. Anything
+else keeps the kernel's name (at most 15 characters on Linux). The portal works
+this out on the host that runs the process, so only that one name leaves it:
+never the arguments, a path or an environment value. It keeps only
+`A-Z a-z 0-9 . _ @ + -`, at most 40 characters. `process` is null when unknown,
+for example for another user's process, which `ss` doesn't show. `scan` reads it live. `list` doesn't reach
 the remote, so it reports what the portal saw at its last scan of that machine:
 when the forward was added, and on every `watch` pass with `[auto]` enabled for
 that machine. `listening` is false when that scan found nothing on the remote
