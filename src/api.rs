@@ -227,6 +227,7 @@ pub(crate) fn scan_json(
         "agent": item.agent,
         "agent_name": item.agent_name,
         "process": item.process,
+        "listening": true,
         "pid": item.pid,
         // Fields from the first scan --json format, kept for existing callers.
         "port": item.port,
