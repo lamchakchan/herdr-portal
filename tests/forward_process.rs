@@ -438,6 +438,19 @@ fn a_node_script_is_named_by_the_scripts_basename() {
 }
 
 #[test]
+fn a_flag_that_takes_a_value_is_skipped_with_it() {
+    let argv = [
+        "node",
+        "-r",
+        "ts-node/register",
+        "/home/someone/api/src/index.ts",
+    ];
+    let (name, crossed) = remote_name("node-r", "node", &argv);
+    assert_eq!(name, "index.ts");
+    assert_only_the_name_crossed(&crossed, &argv, "index.ts", "node");
+}
+
+#[test]
 fn a_plain_binary_keeps_its_comm() {
     let argv = ["/usr/bin/redis-server", "*:6379", "--dir", "/var/lib/redis"];
     let (name, crossed) = remote_name("plain", "redis-server", &argv);

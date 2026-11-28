@@ -731,8 +731,9 @@ fn herdr_result(machine: &Machine, args: &[&str]) -> Result<Value> {
 /// Names a listening process the way a person knows it (ruling 1267), on the host that runs it, so argv never leaves
 /// that host: only the one bare name does. For each pid it is given, `hp_name` prints `herdr-portal-name <pid> <name>`
 /// when the name differs from the kernel's comm, which the caller keeps otherwise:
-/// - an interpreter (python*, node, ruby, perl, java, bun, deno): the module after `-m`, the jar after `-jar`, else the
-///   basename of the first argument that isn't a flag; nothing for inline code (`-c`, `-e`) or no script;
+/// - an interpreter (python*, node, ruby, perl, java, bun, deno): the basename of the first argument that isn't a flag
+///   (so the module after `-m`), or the jar after `-jar`. Flags that take a value (`-r`, `-cp`, `-X` …) skip it too.
+///   Inline code (`-c`, `-e`) or no script leaves the interpreter's name;
 /// - a comm that isn't argv[0]'s basename, such as a thread a runtime renamed `MainThread`: argv[0]'s basename.
 ///
 /// The name keeps only [A-Za-z0-9._@+-] and at most 40 characters. Linux reads /proc; elsewhere `ps` (argv split on
@@ -757,7 +758,6 @@ hp_name() {
     while [ $i -lt ${#args[@]} ]; do
       a=${args[$i]}
       case $a in
-        -m) name=${args[$((i + 1))]:-}; break ;;
         -jar) a=${args[$((i + 1))]:-}; name=${a##*/}; break ;;
         -c|-e|--eval|-p|--print) break ;;
         -cp|-classpath|--class-path|-r|--require|-W|-X|--loader|--import) i=$((i + 2)); continue ;;
