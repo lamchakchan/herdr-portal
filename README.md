@@ -210,7 +210,7 @@ return `{"ok": true, "port": {...}}`. Every port has this shape:
   "workspace": "web", "workspace_id": "w3", "tab_id": "w3:t1", "pane_id": "w3:p2",
   "origin": "manual",
   "agent": "claude", "agent_name": null,
-  "process": "node", "pid": 4242
+  "process": "node", "listening": true, "pid": 4242
 }
 ```
 
@@ -228,6 +228,23 @@ matched by directory, and `list` reports only the `pane_id` that `add` saved.
 (`add`, the picker or restore), `request` (an agent request) or `auto`; it is
 null for a port that isn't saved. Asking `add` for a forward that is already active
 returns it unchanged.
+
+`process` names the program listening on the remote port the way a person
+knows it: an interpreter (python, node, ruby, perl, java, bun, deno) by its
+script or module (`python3 -m uvicorn` is `uvicorn`, `node …/vite.js` is
+`vite.js`), and a process whose kernel name isn't its program's, such as a
+thread a runtime renamed `MainThread`, by the program's file name. Anything
+else keeps the kernel's name (at most 15 characters on Linux). The portal works
+this out on the host that runs the process, so only that one name leaves it:
+never the arguments, a path or an environment value. It keeps only
+`A-Z a-z 0-9 . _ @ + -`, at most 40 characters. `process` is null when unknown,
+for example for another user's process, which `ss` doesn't show. `scan` reads it live. `list` doesn't reach
+the remote, so it reports what the portal saw at its last scan of that machine:
+when the forward was added, and on every `watch` pass with `[auto]` enabled for
+that machine. `listening` is false when that scan found nothing on the remote
+port (and `process` is then null), and null when the forward has never been
+scanned, such as one saved by an older version. `scan` rows are always
+`listening`. `list` never sets `pid`.
 
 With `--json`, an error's `message` is fixed text for SSH and remote-command failures. It never quotes the SSH
 target, or ssh's or a remote command's stderr, which can name the user, the host or a home path. Without `--json`, the

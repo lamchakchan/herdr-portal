@@ -513,12 +513,18 @@ fn satisfy(
             .iter()
             .find(|(id, _)| *id == req.workspace_id)
             .map_or(req.workspace_id.as_str(), |(_, l)| l.as_str());
+        // The request names no listener, so a scan does; a failed one leaves the name to the next auto pass.
+        let listeners = scan_listeners(machine).ok();
+        let seen = listeners
+            .as_deref()
+            .map_or(Seen::NotScanned, |l| Seen::on(l, req.remote_port));
         let forward = add_forward(
             machine,
             req.remote_port,
             Some(local_port),
             label,
             Some(&req.pane_id),
+            seen,
         )?;
         mark_origin(machine, forward.local_port, Origin::Request)?;
         Ok((forward.local_port, "add"))
