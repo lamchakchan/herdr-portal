@@ -191,6 +191,21 @@ fn row(
     })
 }
 
+/// Saves what this pass's scan saw on each saved forward's remote port, for `list` to show. Writes only on a change.
+fn refresh_seen(machine: &Machine, listeners: &[Listener]) -> Result<()> {
+    let mut items = load_forwards()?;
+    let mut changed = false;
+    for item in items.iter_mut() {
+        if requests::same_machine(item, machine) {
+            changed |= item.see(Seen::on(listeners, item.remote_port));
+        }
+    }
+    if changed {
+        save_forwards(&items)?;
+    }
+    Ok(())
+}
+
 /// One auto-forward pass for one machine. `requested` holds remote ports an
 /// agent request currently wants; those are never stopped here.
 pub(crate) fn tick_machine(
@@ -201,10 +216,9 @@ pub(crate) fn tick_machine(
     let mut memory = load_memory();
     let mut actions = Vec::new();
     let wanted = if config.enabled && config.allows_machine(machine) {
-        candidates(
-            config,
-            &attribute_ports(machine, &scan_listeners(machine)?)?,
-        )
+        let listeners = scan_listeners(machine)?;
+        refresh_seen(machine, &listeners)?;
+        candidates(config, &attribute_ports(machine, &listeners)?)
     } else {
         Vec::new()
     };
@@ -226,6 +240,7 @@ pub(crate) fn tick_machine(
                 Some(item.port),
                 &item.workspace_label,
                 item.pane_id.as_deref(),
+                Seen::Listener(&item.process),
             )
             .and_then(|f| {
                 requests::mark_origin(machine, f.local_port, Origin::Auto)?;

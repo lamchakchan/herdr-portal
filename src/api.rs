@@ -198,7 +198,9 @@ pub(crate) fn forward_json(forward: &Forward, state: State) -> Value {
         "origin": forward.origin,
         "agent": Value::Null,
         "agent_name": Value::Null,
-        "process": Value::Null,
+        // As of the portal's last scan of the machine; `list` itself never reaches it. No pid (ruling 958).
+        "process": forward.process,
+        "listening": forward.listening,
         "pid": Value::Null,
     })
 }
@@ -376,8 +378,15 @@ pub(crate) fn cmd_add(args: &[String], json_out: bool) -> Result<()> {
 
     let mut workspace = args.flags.get("--workspace").cloned().unwrap_or_default();
     let mut pane = args.flags.get("--pane").cloned();
-    if workspace.is_empty() || pane.is_none() {
-        if let Ok(ports) = attribute_ports(&machine, &scan_listeners(&machine)?) {
+    let attribute = workspace.is_empty() || pane.is_none();
+    // The scan names the process. It fails the add only when the workspace or pane has to come from it, as before.
+    let listeners = match scan_listeners(&machine) {
+        Ok(listeners) => Some(listeners),
+        Err(error) if attribute => return Err(error),
+        Err(_) => None,
+    };
+    if let (true, Some(listeners)) = (attribute, &listeners) {
+        if let Ok(ports) = attribute_ports(&machine, listeners) {
             if let Some(item) = ports.iter().find(|p| p.port == remote_port) {
                 if workspace.is_empty() {
                     workspace = item.workspace_label.clone();
@@ -388,12 +397,16 @@ pub(crate) fn cmd_add(args: &[String], json_out: bool) -> Result<()> {
             }
         }
     }
+    let seen = listeners
+        .as_deref()
+        .map_or(Seen::NotScanned, |l| Seen::on(l, remote_port));
     let forward = add_forward(
         &machine,
         remote_port,
         local_port,
         &workspace,
         pane.as_deref(),
+        seen,
     )?;
     report_add(
         &machine,
