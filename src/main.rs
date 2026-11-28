@@ -112,7 +112,10 @@ impl Forward {
 /// The bare command name: the last `/` segment, `None` when the scan couldn't name it. Never argv, never a path.
 fn command_name(name: &str) -> Option<String> {
     let name = name.rsplit('/').next().unwrap_or("").trim();
-    (!name.is_empty() && name != "unknown").then(|| name.to_string())
+    if name == "unknown" {
+        return None;
+    }
+    clean_name(name)
 }
 
 /// Who opened a forward. `watch` only ever stops the ones it opened.
@@ -725,18 +728,119 @@ fn herdr_result(machine: &Machine, args: &[&str]) -> Result<Value> {
     Ok(payload.get("result").cloned().unwrap_or(payload))
 }
 
-/// Lists a remote's TCP listeners. lsof's `+c 0` gives the whole command name, not its first 9 characters.
+/// Names a listening process the way a person knows it (ruling 1267), on the host that runs it, so argv never leaves
+/// that host: only the one bare name does. For each pid it is given, `hp_name` prints `herdr-portal-name <pid> <name>`
+/// when the name differs from the kernel's comm, which the caller keeps otherwise:
+/// - an interpreter (python*, node, ruby, perl, java, bun, deno): the module after `-m`, the jar after `-jar`, else the
+///   basename of the first argument that isn't a flag; nothing for inline code (`-c`, `-e`) or no script;
+/// - a comm that isn't argv[0]'s basename, such as a thread a runtime renamed `MainThread`: argv[0]'s basename.
+///
+/// The name keeps only [A-Za-z0-9._@+-] and at most 40 characters. Linux reads /proc; elsewhere `ps` (argv split on
+/// spaces). Written for bash 3.2, which macOS ships.
+const NAME_FN: &str = r#"
+hp_name() {
+  local pid=$1 comm="" exe a i=1 interp=0 name args=()
+  if [ -r "/proc/$pid/cmdline" ]; then
+    while IFS= read -r -d '' a || [ -n "$a" ]; do args+=("$a"); done < "/proc/$pid/cmdline"
+    comm=$(cat "/proc/$pid/comm" 2>/dev/null) || comm=""
+  else
+    read -r -a args <<< "$(ps -p "$pid" -o args= 2>/dev/null)" || true
+    comm=$(ps -p "$pid" -o comm= 2>/dev/null) || comm=""
+    comm=${comm##*/}
+  fi
+  [ ${#args[@]} -gt 0 ] || return 0
+  exe=${args[0]##*/}
+  case $exe in python*|node|ruby|perl|java|bun|deno) interp=1 ;; esac
+  if [ $interp = 0 ] && [ "$comm" = "${exe:0:15}" ]; then return 0; fi
+  name=$exe
+  if [ $interp = 1 ]; then
+    while [ $i -lt ${#args[@]} ]; do
+      a=${args[$i]}
+      case $a in
+        -m) name=${args[$((i + 1))]:-}; break ;;
+        -jar) a=${args[$((i + 1))]:-}; name=${a##*/}; break ;;
+        -c|-e|--eval|-p|--print) break ;;
+        -cp|-classpath|--class-path|-r|--require|-W|-X|--loader|--import) i=$((i + 2)); continue ;;
+        -*) ;;
+        *) name=${a##*/}; break ;;
+      esac
+      i=$((i + 1))
+    done
+  fi
+  name=$(printf '%s' "$name" | LC_ALL=C tr -cd 'A-Za-z0-9._@+-' | cut -c1-40) || name=""
+  if [ -n "$name" ] && [ "$name" != "$comm" ]; then printf 'herdr-portal-name %s %s\n' "$pid" "$name"; fi
+  return 0
+}
+"#;
+
+/// Lists a remote's TCP listeners, then names each one's process with `NAME_FN`. lsof's `+c 0` gives the whole command
+/// name, not its first 9 characters.
 const REMOTE_LISTENERS: &str = r#"
 set -e
 if command -v ss >/dev/null 2>&1; then
-  ss -ltnpH 2>/dev/null || ss -ltnp
+  out=$(ss -ltnpH 2>/dev/null || ss -ltnp)
+  pids=$(printf '%s\n' "$out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u) || pids=""
 elif command -v lsof >/dev/null 2>&1; then
-  lsof +c 0 -nP -iTCP -sTCP:LISTEN
+  out=$(lsof +c 0 -nP -iTCP -sTCP:LISTEN)
+  pids=$(printf '%s\n' "$out" | awk 'NR > 1 { print $2 }' | sort -u) || pids=""
 else
   echo 'remote host needs ss or lsof' >&2
   exit 1
 fi
+printf '%s\n' "$out"
+for pid in $pids; do hp_name "$pid"; done
 "#;
+
+/// Runs `NAME_FN` for each pid given as an argument, on this machine.
+const LOCAL_NAMES: &str = "for pid in \"$@\"; do hp_name \"$pid\"; done\n";
+
+const NAME_LINE: &str = "herdr-portal-name ";
+
+/// Gives each listener the name `NAME_FN` printed for its pid, cleaned again to the same rule here.
+fn apply_names(text: &str, listeners: &mut [Listener]) {
+    let names: HashMap<u32, String> = text
+        .lines()
+        .filter_map(|line| {
+            let (pid, name) = line.strip_prefix(NAME_LINE)?.split_once(' ')?;
+            Some((pid.parse().ok()?, clean_name(name)?))
+        })
+        .collect();
+    for listener in listeners {
+        if let Some(name) = listener.pid.and_then(|pid| names.get(&pid)) {
+            listener.process = name.clone();
+        }
+    }
+}
+
+/// Only [A-Za-z0-9._@+-], at most 40 characters; `None` when nothing (or only dots) is left.
+fn clean_name(name: &str) -> Option<String> {
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "._@+-".contains(*c))
+        .take(40)
+        .collect();
+    (!name.trim_matches('.').is_empty()).then_some(name)
+}
+
+/// Names this machine's listeners the way the remote script does, from the same `NAME_FN`.
+fn name_local(listeners: &mut [Listener]) {
+    let pids: Vec<String> = listeners
+        .iter()
+        .filter_map(|l| l.pid)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    let script = format!("{NAME_FN}{LOCAL_NAMES}");
+    let mut argv = vec!["/bin/bash", "-s", "--"];
+    argv.extend(pids.iter().map(String::as_str));
+    if let Ok((0, stdout, _)) = run_cmd(&argv, Some(&script)) {
+        apply_names(&stdout, listeners);
+    }
+}
 
 fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
     if is_local(machine) {
@@ -751,13 +855,15 @@ fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
         if code != 0 {
             return Err(api::err_with("internal", LISTENERS_FAILED, stderr.trim()));
         }
-        return Ok(parse_listeners(&stdout));
+        let mut listeners = parse_listeners(&stdout);
+        name_local(&mut listeners);
+        return Ok(listeners);
     }
     ensure_master(&machine.target)?;
     let mut args = ssh_base(&machine.target)?;
     args.extend([machine.target.clone(), "bash".into(), "-s".into()]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, stdout, stderr) = run_cmd(&refs, Some(REMOTE_LISTENERS))?;
+    let (code, stdout, stderr) = run_cmd(&refs, Some(&format!("{NAME_FN}{REMOTE_LISTENERS}")))?;
     if code != 0 {
         return Err(remote_failure(
             code,
@@ -766,7 +872,9 @@ fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
             stderr.trim(),
         ));
     }
-    Ok(parse_listeners(&stdout))
+    let mut listeners = parse_listeners(&stdout);
+    apply_names(&stdout, &mut listeners);
+    Ok(listeners)
 }
 
 /// Where macOS keeps `lsof`. A caller may start the portal with a PATH that leaves /usr/sbin out (Headway does), and

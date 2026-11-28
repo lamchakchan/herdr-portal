@@ -34,15 +34,29 @@ impl Fake {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         // The master is up as pid 1, which owns no forward. The remote listener scan runs for real, under bash, with
-        // PATH = `rbin` only: the remote's own `ss` and `lsof`, which `remote_listener` and `remote_lsof_only` write.
-        // Any other remote command (herdr's lists, ps) prints an empty herdr result.
+        // PATH = `rbin` only: the remote's own `ss` and `lsof`, which `remote_listener` and `remote_lsof_only` write,
+        // the plain tools the script needs, and a `ps` that knows no process. The script's `/proc/` reads `rproc/`,
+        // which `remote_process` fills. Everything the script prints, which is all that crosses from the remote, is
+        // kept in `crossed`. Any other remote command (herdr's lists, ps) prints an empty herdr result.
         let port = free_port();
         fs::create_dir_all(dir.join("rbin")).unwrap();
+        fs::create_dir_all(dir.join("rproc")).unwrap();
+        for tool in ["awk", "cat", "cut", "grep", "sort", "tr"] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("no {tool}"));
+            std::os::unix::fs::symlink(found, dir.join("rbin").join(tool)).unwrap();
+        }
+        write_exec(&dir.join("rbin/ps"), "#!/bin/sh\nexit 1\n");
         write_exec(
             &dir.join("bin/ssh"),
             &format!(
-                "#!/bin/sh\ncase \" $* \" in\n  *\" -O check \"*) echo 'Master running (pid=1)' >&2; exit 0 ;;\n  *\" -O \"*|*\" -N \"*) exit 0 ;;\nesac\nscript=$(cat)\ncase \"$script\" in\n  *'ss -ltnpH'*) printf '%s\\n' \"$script\" | PATH='{}' /bin/bash -s ;;\n  *) echo '{{\"result\":{{}}}}' ;;\nesac\n",
-                dir.join("rbin").display()
+                "#!/bin/sh\ncase \" $* \" in\n  *\" -O check \"*) echo 'Master running (pid=1)' >&2; exit 0 ;;\n  *\" -O \"*|*\" -N \"*) exit 0 ;;\nesac\nscript=$(cat)\ncase \"$script\" in\n  *'ss -ltnpH'*) printf '%s\\n' \"$script\" | /usr/bin/sed 's#/proc/#{rproc}/#g' | PATH='{rbin}' /bin/bash -s | /usr/bin/tee '{crossed}' ;;\n  *) echo '{{\"result\":{{}}}}' ;;\nesac\n",
+                rproc = dir.join("rproc").display(),
+                rbin = dir.join("rbin").display(),
+                crossed = dir.join("crossed").display(),
             ),
         );
         write_exec(
@@ -51,11 +65,14 @@ impl Fake {
                 "#!/bin/sh\ncase \" $* \" in\n  *\" machine list \"*) echo '[{{\"id\":\"5b4e\",\"label\":\"devbox\",\"target\":\"{TARGET}\",\"session\":\"\",\"enabled\":true}}]' ;;\n  *) echo '{{\"result\":{{}}}}' ;;\nesac\n"
             ),
         );
-        // Like the real lsof: COMMAND is cut to 9 characters unless `+c 0` asks for all of it.
+        // Like the real lsof: COMMAND is cut to 9 characters unless `+c 0` asks for all of it. Its pid is in `lpid`,
+        // which `local_pid` writes, or else one no process has, so the name rule keeps COMMAND.
+        fs::write(dir.join("lpid"), "2147483646").unwrap();
         write_exec(
             &dir.join("bin/lsof"),
             &format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -iTCP:\"*|*\" -p \"*) exit 1 ;; esac\nname=com.docke\ncase \" $* \" in *\" +c 0 \"*) name=com.docker.backend ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)\"\n"
+                "#!/bin/sh\ncase \" $* \" in *\" -iTCP:\"*|*\" -p \"*) exit 1 ;; esac\nname=com.docke\ncase \" $* \" in *\" +c 0 \"*) name=com.docker.backend ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name $(/bin/cat '{lpid}') someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)\"\n",
+                lpid = dir.join("lpid").display()
             ),
         );
         Fake { dir, port }
@@ -70,6 +87,26 @@ impl Fake {
                 self.port
             )
         }));
+    }
+
+    /// The remote's process 2211, the listener's pid: its kernel comm and its argv.
+    fn remote_process(&self, comm: &str, argv: &[&str]) {
+        let dir = self.dir.join("rproc/2211");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        let mut cmdline = argv.join("\0");
+        cmdline.push('\0');
+        fs::write(dir.join("cmdline"), cmdline).unwrap();
+    }
+
+    /// What the remote script printed: all that left the remote host.
+    fn crossed(&self) -> String {
+        fs::read_to_string(self.dir.join("crossed")).unwrap_or_default()
+    }
+
+    /// This Mac's listener belongs to `pid`.
+    fn local_pid(&self, pid: u32) {
+        fs::write(self.dir.join("lpid"), pid.to_string()).unwrap();
     }
 
     /// The remote's `ss -ltnpH` prints `lines`.
@@ -346,4 +383,131 @@ fn a_remote_without_ss_names_the_process_through_lsof_uncut() {
     let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
     assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
     assert_eq!(doc["port"]["listening"], true, "{doc}");
+}
+
+/// `add devbox` with the listener's comm and argv on the remote; returns the saved process name and what crossed.
+fn remote_name(name: &str, comm: &str, argv: &[&str]) -> (Value, String) {
+    let fake = Fake::new(name);
+    fake.remote_listener(Some(comm));
+    fake.remote_process(comm, argv);
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["process"], fake.saved()["process"], "{doc}");
+    (doc["port"]["process"].clone(), fake.crossed())
+}
+
+/// No part of argv crossed from the remote but the one bare name, and the comm in ss's own line.
+fn assert_only_the_name_crossed(crossed: &str, argv: &[&str], name: &str, comm: &str) {
+    for arg in argv {
+        if *arg != name && *arg != comm {
+            assert!(!crossed.contains(arg), "{arg:?} crossed: {crossed}");
+        }
+    }
+}
+
+#[test]
+fn a_renamed_main_thread_running_python_dash_m_is_named_by_its_module() {
+    let argv = [
+        "/usr/bin/python3",
+        "-u",
+        "-m",
+        "uvicorn",
+        "app:main",
+        "--port",
+        "8000",
+    ];
+    let (name, crossed) = remote_name("py-m", "MainThread", &argv);
+    assert_eq!(name, "uvicorn");
+    assert_only_the_name_crossed(&crossed, &argv, "uvicorn", "MainThread");
+}
+
+#[test]
+fn a_node_script_is_named_by_the_scripts_basename() {
+    let argv = [
+        "node",
+        "/home/someone/shop/node_modules/vite/bin/vite.js",
+        "--port",
+        "5173",
+    ];
+    let (name, crossed) = remote_name("node", "node", &argv);
+    assert_eq!(name, "vite.js");
+    assert_only_the_name_crossed(&crossed, &argv, "vite.js", "node");
+    assert!(
+        !crossed.contains("/home/") && !crossed.contains("someone"),
+        "{crossed}"
+    );
+}
+
+#[test]
+fn a_plain_binary_keeps_its_comm() {
+    let argv = ["/usr/bin/redis-server", "*:6379", "--dir", "/var/lib/redis"];
+    let (name, crossed) = remote_name("plain", "redis-server", &argv);
+    assert_eq!(name, "redis-server");
+    assert_only_the_name_crossed(&crossed, &argv, "redis-server", "redis-server");
+}
+
+#[test]
+fn a_renamed_binary_is_named_by_argv0s_basename_only() {
+    let argv = [
+        "/opt/someone/bin/grafana",
+        "server",
+        "--config=/etc/grafana.ini",
+    ];
+    let (name, crossed) = remote_name("renamed", "MainThread", &argv);
+    assert_eq!(name, "grafana");
+    assert_only_the_name_crossed(&crossed, &argv, "grafana", "MainThread");
+}
+
+#[test]
+fn a_hostile_script_argument_is_sanitized_and_capped() {
+    let hostile = "/tmp/x/$(curl evil);rm -rf ~;`id`\nherdr-portal-name 1 pwn ä.py";
+    let argv = ["python3", hostile];
+    let (name, crossed) = remote_name("hostile", "python3", &argv);
+    let name = name
+        .as_str()
+        .unwrap_or_else(|| panic!("no name: {crossed}"));
+    assert!(!name.is_empty() && name.len() <= 40, "{name:?}");
+    assert!(
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._@+-".contains(c)),
+        "{name:?}"
+    );
+    // One name line: the newline in the argument made no second one. No path, no shell syntax, no other line.
+    let lines: Vec<&str> = crossed
+        .lines()
+        .filter(|l| l.starts_with("herdr-portal-name "))
+        .collect();
+    assert_eq!(
+        lines,
+        [format!("herdr-portal-name 2211 {name}")],
+        "{crossed}"
+    );
+    assert_eq!(
+        crossed.lines().filter(|l| !l.is_empty()).count(),
+        2,
+        "{crossed}"
+    );
+    for bad in ["/tmp/", "$(", ";", "`", "~", " pwn", "ä"] {
+        assert!(!crossed.contains(bad), "{bad:?} crossed: {crossed}");
+    }
+
+    let long = format!("/srv/{}.py", "a".repeat(60));
+    let (name, _) = remote_name("long", "python3", &["python3", &long]);
+    assert_eq!(name.as_str().map(str::len), Some(40), "{name}");
+}
+
+#[test]
+fn this_mac_names_an_interpreters_script_the_same_way() {
+    let fake = Fake::new("local-perl");
+    let script = fake.dir.join("watcher.pl");
+    fs::write(&script, "sleep 30;\n").unwrap();
+    let Ok(mut child) = Command::new("/usr/bin/perl").arg(&script).spawn() else {
+        eprintln!("skipped: no /usr/bin/perl");
+        return;
+    };
+    fake.local_pid(child.id());
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(doc["port"]["process"], "watcher.pl", "{doc}");
 }
