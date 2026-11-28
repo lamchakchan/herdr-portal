@@ -33,15 +33,16 @@ impl Fake {
         for sub in ["bin", "state", "cfg"] {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        // The master is up as pid 1, which owns no forward. A remote command whose script runs `ss` prints the file
-        // `listeners`; any other (herdr's lists, ps) prints an empty herdr result.
+        // The master is up as pid 1, which owns no forward. The remote listener scan runs for real, under bash, with
+        // PATH = `rbin` only: the remote's own `ss` and `lsof`, which `remote_listener` and `remote_lsof_only` write.
+        // Any other remote command (herdr's lists, ps) prints an empty herdr result.
         let port = free_port();
-        let listeners = dir.join("listeners");
+        fs::create_dir_all(dir.join("rbin")).unwrap();
         write_exec(
             &dir.join("bin/ssh"),
             &format!(
-                "#!/bin/sh\ncase \" $* \" in\n  *\" -O check \"*) echo 'Master running (pid=1)' >&2; exit 0 ;;\n  *\" -O \"*|*\" -N \"*) exit 0 ;;\nesac\nif grep -q 'ss -ltnpH'; then cat '{}' 2>/dev/null; else echo '{{\"result\":{{}}}}'; fi\nexit 0\n",
-                listeners.display()
+                "#!/bin/sh\ncase \" $* \" in\n  *\" -O check \"*) echo 'Master running (pid=1)' >&2; exit 0 ;;\n  *\" -O \"*|*\" -N \"*) exit 0 ;;\nesac\nscript=$(cat)\ncase \"$script\" in\n  *'ss -ltnpH'*) printf '%s\\n' \"$script\" | PATH='{}' /bin/bash -s ;;\n  *) echo '{{\"result\":{{}}}}' ;;\nesac\n",
+                dir.join("rbin").display()
             ),
         );
         write_exec(
@@ -60,15 +61,41 @@ impl Fake {
         Fake { dir, port }
     }
 
-    /// What the remote's `ss -ltnpH` prints: `Some(name)` for one listener on the forward's port, `None` for nothing listening.
+    /// The remote's `ss -ltnpH`: `Some(name)` for one listener on the forward's remote port, `None` for nothing
+    /// listening.
     fn remote_listener(&self, name: Option<&str>) {
-        let text = name.map_or(String::new(), |n| {
+        self.remote_ss(&name.map_or(String::new(), |n| {
             format!(
                 "LISTEN 0 4096 127.0.0.1:{} 0.0.0.0:* users:((\"{n}\",pid=2211,fd=23))\n",
                 self.port
             )
-        });
-        fs::write(self.dir.join("listeners"), text).unwrap();
+        }));
+    }
+
+    /// The remote's `ss -ltnpH` prints `lines`.
+    fn remote_ss(&self, lines: &str) {
+        fs::write(self.dir.join("listeners"), lines).unwrap();
+        write_exec(
+            &self.dir.join("rbin/ss"),
+            &format!(
+                "#!/bin/sh\nexec /bin/cat '{}'\n",
+                self.dir.join("listeners").display()
+            ),
+        );
+    }
+
+    /// A remote with no `ss`, whose `lsof` cuts COMMAND to 9 characters unless `+c 0` asks for all of it, as the real
+    /// one does. On Linux the whole name is the kernel's comm, at most 15 characters.
+    fn remote_lsof_only(&self, name: &str) {
+        let _ = fs::remove_file(self.dir.join("rbin/ss"));
+        let short: String = name.chars().take(9).collect();
+        write_exec(
+            &self.dir.join("rbin/lsof"),
+            &format!(
+                "#!/bin/sh\nname={short}\ncase \" $* \" in *\" +c 0 \"*) name={name} ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{} (LISTEN)\"\n",
+                self.port
+            ),
+        );
     }
 
     /// One saved forward to devbox on the fake's port, with `extra` JSON fields (empty for a state file from before this change).
@@ -76,6 +103,15 @@ impl Fake {
         let rows = format!(
             r#"[{{"machine_id":"5b4e","label":"devbox","target":"{TARGET}","remote_port":{port},"local_port":{port}{extra}}}]"#,
             port = self.port
+        );
+        fs::write(self.dir.join("state/forwards.json"), rows).unwrap();
+    }
+
+    /// One saved forward to devbox from the fake's port as the remote port to `local`, another port.
+    fn forward_to(&self, local: u16, extra: &str) {
+        let rows = format!(
+            r#"[{{"machine_id":"5b4e","label":"devbox","target":"{TARGET}","remote_port":{},"local_port":{local}{extra}}}]"#,
+            self.port
         );
         fs::write(self.dir.join("state/forwards.json"), rows).unwrap();
     }
@@ -231,4 +267,83 @@ fn a_command_name_longer_than_nine_characters_survives_on_this_mac() {
     let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
     assert_eq!(doc["port"]["process"], "com.docker.backend", "{doc}");
     assert_eq!(fake.saved()["process"], "com.docker.backend");
+}
+
+#[test]
+fn a_watch_pass_reads_the_remote_port_not_the_local_one() {
+    let fake = Fake::new("mapped");
+    fake.auto_on();
+    let local = free_port();
+    fake.forward_to(local, "");
+
+    fake.remote_listener(Some("node"));
+    fake.run(&["watch", "--once", "--json"]);
+    let saved = fake.saved();
+    assert_eq!(saved["process"], "node", "{saved}");
+    assert_eq!(saved["listening"], true, "{saved}");
+
+    // Something listens on the remote host at the forward's local port number, and nothing at its remote port.
+    fake.remote_ss(&format!(
+        "LISTEN 0 4096 127.0.0.1:{local} 0.0.0.0:* users:((\"redis-server\",pid=7,fd=6))\n"
+    ));
+    fake.run(&["watch", "--once", "--json"]);
+    let saved = fake.saved();
+    assert!(saved.get("process").is_none_or(Value::is_null), "{saved}");
+    assert_eq!(saved["listening"], false, "{saved}");
+}
+
+#[test]
+fn add_with_another_local_port_names_the_remote_ports_process() {
+    let fake = Fake::new("add-mapped");
+    let local = free_port();
+    fake.remote_ss(&format!(
+        "LISTEN 0 4096 127.0.0.1:{local} 0.0.0.0:* users:((\"redis-server\",pid=7,fd=6))\nLISTEN 0 4096 0.0.0.0:{} 0.0.0.0:* users:((\"node\",pid=2211,fd=23))\n",
+        fake.port
+    ));
+    let doc = fake.run(&[
+        "add",
+        "devbox",
+        &fake.port.to_string(),
+        "--local-port",
+        &local.to_string(),
+        "--json",
+    ]);
+    assert_eq!(doc["port"]["local_port"], local, "{doc}");
+    assert_eq!(doc["port"]["process"], "node", "{doc}");
+}
+
+#[test]
+fn a_remote_listener_ss_names_no_owner_for_gives_null_never_unknown() {
+    // ss shows no `users:` for another user's process, or without the rights `-p` needs.
+    let fake = Fake::new("no-users");
+    fake.remote_ss(&format!(
+        "LISTEN 0 4096 127.0.0.1:{} 0.0.0.0:*\n",
+        fake.port
+    ));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["process"], Value::Null, "{doc}");
+    assert_eq!(doc["port"]["listening"], true, "{doc}");
+    let port = fake.listed();
+    assert_eq!(port["process"], Value::Null, "{port}");
+    assert_eq!(port["listening"], true, "{port}");
+}
+
+#[test]
+fn a_remote_comm_is_kept_as_ss_gives_it() {
+    // Linux comm holds at most 15 characters; Docker-published ports belong to docker-proxy.
+    for name in ["docker-proxy", "kube-controller"] {
+        let fake = Fake::new(&format!("comm-{name}"));
+        fake.remote_listener(Some(name));
+        let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+        assert_eq!(doc["port"]["process"], name, "{doc}");
+    }
+}
+
+#[test]
+fn a_remote_without_ss_names_the_process_through_lsof_uncut() {
+    let fake = Fake::new("remote-lsof");
+    fake.remote_lsof_only("uvicorn-worker");
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
+    assert_eq!(doc["port"]["listening"], true, "{doc}");
 }
