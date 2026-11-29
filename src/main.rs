@@ -810,32 +810,44 @@ hp_name() {
 }
 "#;
 
-/// Reads a pid's working directory on the host that runs it (ruling 1284). Linux: `readlink /proc/<pid>/cwd`, which
-/// fails for another user's process, so no line. A folder since removed, which Linux shows with " (deleted)" added,
-/// gives no line, and nor does a path with a control character, which could end the line early and forge another.
-/// Without /proc: lsof's NAME field, as lsof escapes it, for `lsof_name` to undo here. Each line is
+/// Reads the listeners' working directories on the host that runs them (ruling 1284), for the pids given.
+/// - Linux: `readlink /proc/<pid>/cwd`, which fails for another user's process, so no line. A folder since removed,
+///   which Linux shows with " (deleted)" added, gives no line.
+/// - Without /proc: one `lsof -d cwd` run for all those pids. Its NAME field crosses as lsof escapes it, for
+///   `lsof_name` to undo here, and only while that folder still exists: lsof prints a removed one as its old path.
+///
+/// A path with a control character gives no line, since it could end the line early and forge another. Each line is
 /// `herdr-portal-cwd <pid> <path>` or `herdr-portal-cwd-lsof <pid> <name>`.
 const CWD_FN: &str = r#"
-hp_cwd() {
-  local pid=$1 d a
-  if [ -d "/proc/$pid" ]; then
-    d=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x) || return 0
+hp_cwds() {
+  local pid d a p="" list=""
+  for pid in "$@"; do
+    if [ ! -d "/proc/$pid" ]; then list=${list:+$list,}$pid; continue; fi
+    d=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x) || continue
     d=${d%x}
     d=${d%$'\n'}
-    case $d in *" (deleted)") [ -d "$d" ] || return 0 ;; esac
-    case $d in *[[:cntrl:]]*) return 0 ;; esac
+    case $d in *" (deleted)") [ -d "$d" ] || continue ;; esac
+    case $d in *[[:cntrl:]]*) continue ;; esac
     printf 'herdr-portal-cwd %s %s\n' "$pid" "$d"
-  elif command -v lsof >/dev/null 2>&1; then
-    while IFS= read -r a; do
-      case $a in n*) printf 'herdr-portal-cwd-lsof %s %s\n' "$pid" "${a#n}"; break ;; esac
-    done < <(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null)
-  fi
+  done
+  if [ -z "$list" ] || ! command -v lsof >/dev/null 2>&1; then return 0; fi
+  while IFS= read -r a; do
+    case $a in
+      p*) p=${a#p} ;;
+      n*)
+        case $a in *[[:cntrl:]]*) p=""; continue ;; esac
+        d=$(printf '%bx' "${a#n}")
+        d=${d%x}
+        if [ -n "$p" ] && [ -d "$d" ]; then printf 'herdr-portal-cwd-lsof %s %s\n' "$p" "${a#n}"; fi
+        p="" ;;
+    esac
+  done < <(lsof -a -p "$list" -d cwd -Fn 2>/dev/null)
   return 0
 }
 "#;
 
-/// Lists a remote's TCP listeners, then names each one's process with `NAME_FN` and reads its cwd with `CWD_FN`. lsof's `+c 0` gives the whole command
-/// name, not its first 9 characters.
+/// Lists a remote's TCP listeners, then names each one's process with `NAME_FN` and reads its cwd with `CWD_FN`.
+/// lsof's `+c 0` gives the whole command name, not its first 9 characters.
 const REMOTE_LISTENERS: &str = r#"
 set -e
 if command -v ss >/dev/null 2>&1; then
@@ -849,20 +861,52 @@ else
   exit 1
 fi
 printf '%s\n' "$out"
-for pid in $pids; do hp_name "$pid"; hp_cwd "$pid"; done
+for pid in $pids; do hp_name "$pid"; done
+hp_cwds $pids
 "#;
 
 /// Runs `NAME_FN` for each pid given as an argument, on this machine.
 const LOCAL_NAMES: &str = "for pid in \"$@\"; do hp_name \"$pid\"; done\n";
 
-const NAME_LINE: &str = "herdr-portal-name ";
-const CWD_LINE: &str = "herdr-portal-cwd ";
-const CWD_LSOF_LINE: &str = "herdr-portal-cwd-lsof ";
+/// A line the remote script or `LOCAL_NAMES` printed itself, not ss or lsof.
+#[derive(Debug, PartialEq)]
+enum OwnLine<'a> {
+    /// `herdr-portal-name <pid> <name>`: the name is [A-Za-z0-9._@+-] only, so an lsof line never has this shape.
+    Name(u32, &'a str),
+    /// `herdr-portal-cwd <pid> /<path>`
+    Cwd(u32, &'a str),
+    /// `herdr-portal-cwd-lsof <pid> /<name, as lsof escapes it>`
+    CwdLsof(u32, &'a str),
+}
+
+/// The line as one the script printed, by its exact shape; `None` for anything else, such as an lsof line for a
+/// command whose name starts the same way (lsof's USER column never starts with `/`).
+fn own_line(line: &str) -> Option<OwnLine<'_>> {
+    let (kind, rest) = line.split_once(' ')?;
+    let (pid, value) = rest.split_once(' ')?;
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid = pid.parse().ok()?;
+    match kind {
+        "herdr-portal-name"
+            if !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._@+-".contains(c)) =>
+        {
+            Some(OwnLine::Name(pid, value))
+        }
+        "herdr-portal-cwd" if value.starts_with('/') => Some(OwnLine::Cwd(pid, value)),
+        "herdr-portal-cwd-lsof" if value.starts_with('/') => Some(OwnLine::CwdLsof(pid, value)),
+        _ => None,
+    }
+}
 
 /// The script's listing without its own lines, so a path that reads like an ss or lsof line makes no listener.
 fn listing(text: &str) -> String {
     text.lines()
-        .filter(|line| !line.starts_with("herdr-portal-"))
+        .filter(|line| own_line(line).is_none())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -872,17 +916,12 @@ fn apply_cwds(text: &str, listeners: &mut [Listener]) {
     let cwds: HashMap<u32, String> = text
         .lines()
         .filter_map(|line| {
-            let (rest, lsof) = match line.strip_prefix(CWD_LSOF_LINE) {
-                Some(rest) => (rest, true),
-                None => (line.strip_prefix(CWD_LINE)?, false),
+            let (pid, path) = match own_line(line)? {
+                OwnLine::Cwd(pid, path) => (pid, path.to_string()),
+                OwnLine::CwdLsof(pid, name) => (pid, lsof_name(name)?),
+                OwnLine::Name(..) => return None,
             };
-            let (pid, path) = rest.split_once(' ')?;
-            let path = if lsof {
-                lsof_name(path)?
-            } else {
-                path.to_string()
-            };
-            Some((pid.parse().ok()?, clean_cwd(&path)?))
+            Some((pid, clean_cwd(&path)?))
         })
         .collect();
     for listener in listeners {
@@ -948,7 +987,12 @@ fn cwd_local(listeners: &mut [Listener]) {
             if let Ok((_, stdout, _)) =
                 run_cmd(&[lsof, "-a", "-p", &list, "-d", "cwd", "-Fn"], None)
             {
-                cwds.extend(lsof_cwds(&stdout));
+                // lsof prints a removed folder as its old path, so only one that still exists counts.
+                cwds.extend(
+                    lsof_cwds(&stdout)
+                        .into_iter()
+                        .filter(|(_, path)| Path::new(path).is_dir()),
+                );
             }
         }
     }
@@ -980,9 +1024,9 @@ fn lsof_cwds(text: &str) -> HashMap<u32, String> {
 fn apply_names(text: &str, listeners: &mut [Listener]) {
     let names: HashMap<u32, String> = text
         .lines()
-        .filter_map(|line| {
-            let (pid, name) = line.strip_prefix(NAME_LINE)?.split_once(' ')?;
-            Some((pid.parse().ok()?, clean_name(name)?))
+        .filter_map(|line| match own_line(line)? {
+            OwnLine::Name(pid, name) => Some((pid, clean_name(name)?)),
+            _ => None,
         })
         .collect();
     for listener in listeners {
