@@ -38,6 +38,8 @@ struct Listener {
     addr: String,
     process: String,
     pid: Option<u32>,
+    /// Its working directory, the full path, when the scan could read it (ruling 1284).
+    cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,6 +54,7 @@ struct WorkspacePort {
     agent: Option<String>,
     agent_name: Option<String>,
     pid: Option<u32>,
+    cwd: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -73,6 +76,10 @@ struct Forward {
     /// Whether anything listened on `remote_port` at that scan; `None` until a scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listening: Option<bool>,
+    /// That listener's working directory, the full path (ruling 1284, which amends 958 for this one field); `None`
+    /// when nothing listened or the scan couldn't read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
 }
 
 /// What a scan saw on a forward's remote port.
@@ -81,8 +88,8 @@ enum Seen<'a> {
     /// No scan ran: what was saved stays.
     NotScanned,
     Nothing,
-    /// A listener, by its command name as ss or lsof gave it.
-    Listener(&'a str),
+    /// A listener, by its command name as ss or lsof gave it, and its working directory when the scan read it.
+    Listener(&'a str, Option<&'a str>),
 }
 
 impl<'a> Seen<'a> {
@@ -90,21 +97,24 @@ impl<'a> Seen<'a> {
         listeners
             .iter()
             .find(|l| l.port == port)
-            .map_or(Seen::Nothing, |l| Seen::Listener(&l.process))
+            .map_or(Seen::Nothing, |l| {
+                Seen::Listener(&l.process, l.cwd.as_deref())
+            })
     }
 }
 
 impl Forward {
     /// Records what a scan saw on the remote port. Returns whether that changed the forward.
     fn see(&mut self, seen: Seen) -> bool {
-        let (process, listening) = match seen {
+        let (process, listening, cwd) = match seen {
             Seen::NotScanned => return false,
-            Seen::Nothing => (None, Some(false)),
-            Seen::Listener(name) => (command_name(name), Some(true)),
+            Seen::Nothing => (None, Some(false), None),
+            Seen::Listener(name, cwd) => (command_name(name), Some(true), cwd.and_then(clean_cwd)),
         };
-        let changed = self.process != process || self.listening != listening;
+        let changed = self.process != process || self.listening != listening || self.cwd != cwd;
         self.process = process;
         self.listening = listening;
+        self.cwd = cwd;
         changed
     }
 }
@@ -116,6 +126,31 @@ fn command_name(name: &str) -> Option<String> {
         return None;
     }
     clean_name(name)
+}
+
+/// The longest working directory the portal keeps or sends, in characters.
+const CWD_MAX: usize = 1024;
+
+/// A working directory as the portal keeps and sends it: an absolute path of at most `CWD_MAX` characters with no
+/// control or format character (a bidi override could make it read as another path), and no U+FFFD, which stands in
+/// for bytes that weren't UTF-8. `None` otherwise.
+fn clean_cwd(path: &str) -> Option<String> {
+    let ok = path.starts_with('/')
+        && path.chars().count() <= CWD_MAX
+        && !path
+            .chars()
+            .any(|c| c.is_control() || is_format(c) || c == '\u{fffd}');
+    ok.then(|| path.to_string())
+}
+
+/// Unicode's format characters (category Cf), and the line and paragraph separators.
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}'
+        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}')
 }
 
 /// Who opened a forward. `watch` only ever stops the ones it opened.
@@ -478,6 +513,7 @@ fn parse_ss(text: &str) -> Vec<Listener> {
                     process
                 },
                 pid,
+                cwd: None,
             })
         })
         .collect()
@@ -496,6 +532,7 @@ fn parse_lsof(text: &str) -> Vec<Listener> {
                 pid: caps.get(2)?.as_str().parse().ok(),
                 addr: caps.get(3)?.as_str().to_string(),
                 port: caps.get(4)?.as_str().parse().ok()?,
+                cwd: None,
             })
         })
         .collect()
@@ -773,7 +810,31 @@ hp_name() {
 }
 "#;
 
-/// Lists a remote's TCP listeners, then names each one's process with `NAME_FN`. lsof's `+c 0` gives the whole command
+/// Reads a pid's working directory on the host that runs it (ruling 1284). Linux: `readlink /proc/<pid>/cwd`, which
+/// fails for another user's process, so no line. A folder since removed, which Linux shows with " (deleted)" added,
+/// gives no line, and nor does a path with a control character, which could end the line early and forge another.
+/// Without /proc: lsof's NAME field, as lsof escapes it, for `lsof_name` to undo here. Each line is
+/// `herdr-portal-cwd <pid> <path>` or `herdr-portal-cwd-lsof <pid> <name>`.
+const CWD_FN: &str = r#"
+hp_cwd() {
+  local pid=$1 d a
+  if [ -d "/proc/$pid" ]; then
+    d=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x) || return 0
+    d=${d%x}
+    d=${d%$'\n'}
+    case $d in *" (deleted)") [ -d "$d" ] || return 0 ;; esac
+    case $d in *[[:cntrl:]]*) return 0 ;; esac
+    printf 'herdr-portal-cwd %s %s\n' "$pid" "$d"
+  elif command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r a; do
+      case $a in n*) printf 'herdr-portal-cwd-lsof %s %s\n' "$pid" "${a#n}"; break ;; esac
+    done < <(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null)
+  fi
+  return 0
+}
+"#;
+
+/// Lists a remote's TCP listeners, then names each one's process with `NAME_FN` and reads its cwd with `CWD_FN`. lsof's `+c 0` gives the whole command
 /// name, not its first 9 characters.
 const REMOTE_LISTENERS: &str = r#"
 set -e
@@ -788,13 +849,132 @@ else
   exit 1
 fi
 printf '%s\n' "$out"
-for pid in $pids; do hp_name "$pid"; done
+for pid in $pids; do hp_name "$pid"; hp_cwd "$pid"; done
 "#;
 
 /// Runs `NAME_FN` for each pid given as an argument, on this machine.
 const LOCAL_NAMES: &str = "for pid in \"$@\"; do hp_name \"$pid\"; done\n";
 
 const NAME_LINE: &str = "herdr-portal-name ";
+const CWD_LINE: &str = "herdr-portal-cwd ";
+const CWD_LSOF_LINE: &str = "herdr-portal-cwd-lsof ";
+
+/// The script's listing without its own lines, so a path that reads like an ss or lsof line makes no listener.
+fn listing(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.starts_with("herdr-portal-"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Gives each listener the cwd `CWD_FN` printed for its pid, when `clean_cwd` keeps it; `None` otherwise.
+fn apply_cwds(text: &str, listeners: &mut [Listener]) {
+    let cwds: HashMap<u32, String> = text
+        .lines()
+        .filter_map(|line| {
+            let (rest, lsof) = match line.strip_prefix(CWD_LSOF_LINE) {
+                Some(rest) => (rest, true),
+                None => (line.strip_prefix(CWD_LINE)?, false),
+            };
+            let (pid, path) = rest.split_once(' ')?;
+            let path = if lsof {
+                lsof_name(path)?
+            } else {
+                path.to_string()
+            };
+            Some((pid.parse().ok()?, clean_cwd(&path)?))
+        })
+        .collect();
+    for listener in listeners {
+        listener.cwd = listener.pid.and_then(|pid| cwds.get(&pid).cloned());
+    }
+}
+
+/// Undoes lsof's escapes in a NAME field: `\\` and `\xNN`. `None` for `\n`, `\t` and the like, which stand for a
+/// control character, for `^` before `@`..`_` or `?`, which is either `^` itself or a control character, and for
+/// bytes that aren't UTF-8.
+fn lsof_name(name: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '\\' => bytes.push(b'\\'),
+                'x' => {
+                    let hex: String = chars.by_ref().take(2).collect();
+                    if hex.len() != 2 || !hex.chars().all(|h| h.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    bytes.push(u8::from_str_radix(&hex, 16).ok()?);
+                }
+                _ => return None,
+            },
+            '^' if matches!(chars.peek(), Some('@'..='_' | '?')) => return None,
+            c => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The pids of these listeners, once each.
+fn listener_pids(listeners: &[Listener]) -> Vec<u32> {
+    let pids: HashSet<u32> = listeners.iter().filter_map(|l| l.pid).collect();
+    pids.into_iter().collect()
+}
+
+/// Reads this machine's listeners' cwds: /proc where there is one, else `lsof -d cwd`, in one run for all of them.
+fn cwd_local(listeners: &mut [Listener]) {
+    let mut cwds: HashMap<u32, String> = HashMap::new();
+    let mut rest = Vec::new();
+    for pid in listener_pids(listeners) {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        if !proc.is_dir() {
+            rest.push(pid.to_string());
+            continue;
+        }
+        let Some(path) = fs::read_link(proc.join("cwd"))
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string))
+        else {
+            continue;
+        };
+        if !(path.ends_with(" (deleted)") && !Path::new(&path).is_dir()) {
+            cwds.insert(pid, path);
+        }
+    }
+    if let (false, Some(lsof)) = (rest.is_empty(), lsof_path()) {
+        let list = rest.join(",");
+        if let Ok(lsof) = path_str(&lsof) {
+            if let Ok((_, stdout, _)) =
+                run_cmd(&[lsof, "-a", "-p", &list, "-d", "cwd", "-Fn"], None)
+            {
+                cwds.extend(lsof_cwds(&stdout));
+            }
+        }
+    }
+    for listener in listeners {
+        listener.cwd = listener
+            .pid
+            .and_then(|pid| cwds.get(&pid))
+            .and_then(|path| clean_cwd(path));
+    }
+}
+
+/// `lsof -Fn` output: a `p<pid>` line, then the pid's `n<name>` lines. The first name for each pid.
+fn lsof_cwds(text: &str) -> HashMap<u32, String> {
+    let mut cwds = HashMap::new();
+    let mut pid = None;
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse::<u32>().ok();
+        } else if let (Some(name), Some(p)) = (line.strip_prefix('n'), pid) {
+            if let Some(path) = lsof_name(name) {
+                cwds.entry(p).or_insert(path);
+            }
+        }
+    }
+    cwds
+}
 
 /// Gives each listener the name `NAME_FN` printed for its pid, cleaned again to the same rule here.
 fn apply_names(text: &str, listeners: &mut [Listener]) {
@@ -824,10 +1004,7 @@ fn clean_name(name: &str) -> Option<String> {
 
 /// Names this machine's listeners the way the remote script does, from the same `NAME_FN`.
 fn name_local(listeners: &mut [Listener]) {
-    let pids: Vec<String> = listeners
-        .iter()
-        .filter_map(|l| l.pid)
-        .collect::<HashSet<_>>()
+    let pids: Vec<String> = listener_pids(listeners)
         .into_iter()
         .map(|p| p.to_string())
         .collect();
@@ -857,13 +1034,15 @@ fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
         }
         let mut listeners = parse_listeners(&stdout);
         name_local(&mut listeners);
+        cwd_local(&mut listeners);
         return Ok(listeners);
     }
     ensure_master(&machine.target)?;
     let mut args = ssh_base(&machine.target)?;
     args.extend([machine.target.clone(), "bash".into(), "-s".into()]);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, stdout, stderr) = run_cmd(&refs, Some(&format!("{NAME_FN}{REMOTE_LISTENERS}")))?;
+    let (code, stdout, stderr) =
+        run_cmd(&refs, Some(&format!("{NAME_FN}{CWD_FN}{REMOTE_LISTENERS}")))?;
     if code != 0 {
         return Err(remote_failure(
             code,
@@ -872,8 +1051,9 @@ fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
             stderr.trim(),
         ));
     }
-    let mut listeners = parse_listeners(&stdout);
+    let mut listeners = parse_listeners(&listing(&stdout));
     apply_names(&stdout, &mut listeners);
+    apply_cwds(&stdout, &mut listeners);
     Ok(listeners)
 }
 
@@ -1054,6 +1234,7 @@ fn attribute_ports(machine: &Machine, listeners: &[Listener]) -> Result<Vec<Work
             agent: pane_ref.agent,
             agent_name: pane_ref.agent_name,
             pid: Some(pid),
+            cwd: listener.cwd.clone(),
         });
     }
     found.sort_by(|a, b| {
@@ -1277,6 +1458,7 @@ fn add_forward(
             origin: Origin::Manual,
             process: None,
             listening: None,
+            cwd: None,
         };
         forward.see(seen);
         let mut items = load_forwards()?;
@@ -1316,6 +1498,7 @@ fn add_forward(
         origin: Origin::Manual,
         process: None,
         listening: None,
+        cwd: None,
     };
     forward.see(seen);
     items.push(forward.clone());
@@ -1667,7 +1850,7 @@ LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
             !forward.see(Seen::on(&listeners, 3000)),
             "no change, no write"
         );
-        assert!(forward.see(Seen::Listener("/opt/tools/bin/vite")));
+        assert!(forward.see(Seen::Listener("/opt/tools/bin/vite", None)));
         assert_eq!(forward.process.as_deref(), Some("vite"));
         // ss names no process it may not read: listening, name unknown.
         assert!(forward.see(Seen::on(
@@ -1681,6 +1864,112 @@ LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
         assert!(forward.see(Seen::on(&listeners, 3001)));
         assert_eq!(
             (forward.process.as_deref(), forward.listening),
+            (None, Some(false))
+        );
+    }
+
+    #[test]
+    fn the_cwd_guard_keeps_only_an_absolute_path_with_no_control_or_format_character() {
+        for path in ["/", "/srv", "/home/dev/my shop/café 東京", "/a@b+c~d"] {
+            assert_eq!(clean_cwd(path).as_deref(), Some(path), "{path:?}");
+        }
+        let at_limit = format!("/{}", "é".repeat(CWD_MAX - 1));
+        assert!(
+            clean_cwd(&at_limit).is_some(),
+            "counted in characters, not bytes"
+        );
+        let over = format!("/{}", "a".repeat(CWD_MAX));
+        for path in [
+            "",
+            "srv",
+            "./srv",
+            "~/srv",
+            over.as_str(),
+            "/a\nb",
+            "/a\rb",
+            "/a\0b",
+            "/a\u{1b}b",
+            "/a\u{9b}b",
+            "/a\u{202e}b",
+            "/a\u{2066}b",
+            "/a\u{200d}b",
+            "/a\u{2028}b",
+            "/a\u{e0041}b",
+            "/a\u{fffd}b",
+        ] {
+            assert_eq!(clean_cwd(path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn lsof_names_lose_their_escapes_and_a_control_character_gives_none() {
+        assert_eq!(
+            lsof_name(r"/Users/dev/caf\xc3\xa9 x\\y").as_deref(),
+            Some(r"/Users/dev/café x\y")
+        );
+        assert_eq!(
+            lsof_name("/Users/dev/café").as_deref(),
+            Some("/Users/dev/café")
+        );
+        assert_eq!(lsof_name("/a/^b/x^").as_deref(), Some("/a/^b/x^"));
+        for name in [
+            r"/a\nb", r"/a\tb", r"/a\x", r"/a\xzz", r"/a\", "/a^Ab", "/a^?b", r"/a\xff",
+        ] {
+            assert_eq!(lsof_name(name), None, "{name:?}");
+        }
+        // A control byte written as `\xNN` decodes, and the guard then refuses it.
+        assert_eq!(lsof_name(r"/a\x01b").as_deref().and_then(clean_cwd), None);
+
+        let cwds = lsof_cwds("p12\nfcwd\nn/srv/a\np13\nfcwd\nn/srv/caf\\xc3\\xa9\nn/srv/second\n");
+        assert_eq!(cwds.get(&12).map(String::as_str), Some("/srv/a"));
+        assert_eq!(cwds.get(&13).map(String::as_str), Some("/srv/café"));
+    }
+
+    #[test]
+    fn the_scripts_own_lines_make_no_listener_and_give_each_pid_its_cwd() {
+        let text = "LISTEN 0 4096 127.0.0.1:3000 0.0.0.0:* users:((\"node\",pid=2211,fd=23))\n\
+            herdr-portal-cwd 2211 /home/dev/LISTEN 0 4096 127.0.0.1:4000 0.0.0.0:* users:((\"x\",pid=9,fd=1))\n\
+            herdr-portal-cwd-lsof 9 /srv/caf\\xc3\\xa9\n\
+            herdr-portal-cwd 7 relative\n";
+        let mut listeners = parse_listeners(&listing(text));
+        assert_eq!(listeners.len(), 1, "{listeners:?}");
+        apply_cwds(text, &mut listeners);
+        assert_eq!(
+            listeners[0].cwd.as_deref(),
+            Some("/home/dev/LISTEN 0 4096 127.0.0.1:4000 0.0.0.0:* users:((\"x\",pid=9,fd=1))")
+        );
+        listeners[0].pid = Some(9);
+        apply_cwds(text, &mut listeners);
+        assert_eq!(listeners[0].cwd.as_deref(), Some("/srv/café"));
+        listeners[0].pid = Some(7);
+        apply_cwds(text, &mut listeners);
+        assert_eq!(listeners[0].cwd, None);
+    }
+
+    #[test]
+    fn a_scan_saves_the_cwd_and_clears_it_with_the_listener() {
+        let rows = r#"[{"machine_id":"5b4e","label":"devbox","target":"t","remote_port":3000,"local_port":3000}]"#;
+        let mut forward = serde_json::from_str::<Vec<Forward>>(rows)
+            .unwrap()
+            .remove(0);
+        assert_eq!(forward.cwd, None);
+        assert!(!serde_json::to_string(&forward).unwrap().contains("cwd"));
+        assert!(forward.see(Seen::Listener("node", Some("/srv/app"))));
+        assert_eq!(forward.cwd.as_deref(), Some("/srv/app"));
+        assert!(
+            !forward.see(Seen::Listener("node", Some("/srv/app"))),
+            "no change, no write"
+        );
+        assert!(
+            forward.see(Seen::Listener("node", Some("/srv/other"))),
+            "a new cwd alone is a change"
+        );
+        assert!(forward.see(Seen::Listener("node", Some("srv"))));
+        assert_eq!(forward.cwd, None, "the guard runs on save");
+        assert!(forward.see(Seen::Listener("node", Some("/srv/app"))));
+        assert!(forward.see(Seen::Nothing));
+        assert_eq!(
+            (forward.cwd.as_deref(), forward.listening),
             (None, Some(false))
         );
     }
