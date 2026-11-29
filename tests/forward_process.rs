@@ -833,3 +833,21 @@ fn this_mac_reads_a_real_processs_cwd_through_lsof() {
     let want = fs::canonicalize(&dir).unwrap();
     assert_eq!(doc["port"]["cwd"], want.to_str().unwrap(), "{doc}");
 }
+
+#[test]
+fn a_pid_lsof_would_reject_is_left_out_of_the_cwd_run() {
+    // Like the real lsof, the fake refuses the whole `-p` list when one entry isn't a number.
+    let fake = Fake::new("cwd-remote-badpid");
+    let _ = fs::remove_file(fake.dir.join("rbin/ss"));
+    write_exec(
+        &fake.dir.join("rbin/lsof"),
+        &format!(
+            "#!/bin/bash\ncase \" $* \" in *\" -d cwd \"*)\n  a=\"$*\"; list=${{a#*-p }}; list=${{list%% *}}\n  case $list in *[!0-9,]*) echo \"lsof: illegal process ID: $list\" >&2; exit 1 ;; esac\n  printf 'p2211\\nfcwd\\nn%s\\n' '{dir}'; exit 0 ;;\nesac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho 'node 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)'\necho 'odd x9 someone 24u IPv4 0x0 0t0 TCP 127.0.0.1:{other} (LISTEN)'\n",
+            dir = fake.dir.display(),
+            port = fake.port,
+            other = free_port(),
+        ),
+    );
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], fake.dir.to_str().unwrap(), "{doc}");
+}

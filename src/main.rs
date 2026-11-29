@@ -813,7 +813,8 @@ hp_name() {
 /// Reads the listeners' working directories on the host that runs them (ruling 1284), for the pids given.
 /// - Linux: `readlink /proc/<pid>/cwd`, which fails for another user's process, so no line. A folder since removed,
 ///   which Linux shows with " (deleted)" added, gives no line.
-/// - Without /proc: one `lsof -d cwd` run for all those pids. Its NAME field crosses as lsof escapes it, for
+/// - Without /proc: one `lsof -d cwd` run for all those pids. An entry that isn't a number is left out, since lsof
+///   refuses the whole list for one. Its NAME field crosses as lsof escapes it, for
 ///   `lsof_name` to undo here, and only while that folder still exists: lsof prints a removed one as its old path.
 ///
 /// A path with a control character gives no line, since it could end the line early and forge another. Each line is
@@ -822,6 +823,7 @@ const CWD_FN: &str = r#"
 hp_cwds() {
   local pid d a p="" list=""
   for pid in "$@"; do
+    case $pid in ''|*[!0-9]*) continue ;; esac
     if [ ! -d "/proc/$pid" ]; then list=${list:+$list,}$pid; continue; fi
     d=$(readlink "/proc/$pid/cwd" 2>/dev/null && printf x) || continue
     d=${d%x}
