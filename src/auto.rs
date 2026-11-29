@@ -240,7 +240,7 @@ pub(crate) fn tick_machine(
                 Some(item.port),
                 &item.workspace_label,
                 item.pane_id.as_deref(),
-                Seen::Listener(&item.process),
+                Seen::Listener(&item.process, item.cwd.as_deref()),
             )
             .and_then(|f| {
                 requests::mark_origin(machine, f.local_port, Origin::Auto)?;

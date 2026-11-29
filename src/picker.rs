@@ -232,7 +232,7 @@ fn toggle(machine: &Machine, port: &WorkspacePort) -> Result<String> {
         Some(local),
         &port.workspace_label,
         port.pane_id.as_deref(),
-        Seen::Listener(&port.process),
+        Seen::Listener(&port.process, port.cwd.as_deref()),
     )?;
     Ok(format!(
         "Forward started: {}",

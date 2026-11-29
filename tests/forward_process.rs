@@ -1,6 +1,7 @@
 //! A saved forward names the process listening on its remote port, and says whether anything was listening when the
 //! portal last scanned that machine: `list --json` is local-only, so it can't ask the remote itself. The name is the
-//! bare command name, never argv or a path, and `list --json` never carries a pid (ruling 958). A fake `ssh`, `herdr`
+//! bare command name, never argv or a path, and `list --json` never carries a pid (ruling 958). It also keeps that
+//! process's working directory, the full path (ruling 1284, which amends 958 for this one field). A fake `ssh`, `herdr`
 //! and `lsof` on PATH stand in for the real ones: no network, no real machine, no real state.
 
 use std::fs;
@@ -37,7 +38,9 @@ impl Fake {
         // PATH = `rbin` only: the remote's own `ss` and `lsof`, which `remote_listener` and `remote_lsof_only` write,
         // the plain tools the script needs, and a `ps` that knows no process. The script's `/proc/` reads `rproc/`,
         // which `remote_process` fills. Everything the script prints, which is all that crosses from the remote, is
-        // kept in `crossed`. Any other remote command (herdr's lists, ps) prints an empty herdr result.
+        // kept in `crossed`. Any other remote command (herdr's lists, ps) prints an empty herdr result. The remote's
+        // `readlink` prints a `rproc/<pid>/cwd` file, which `remote_cwd` writes, and fails when there is none, as the
+        // real one does for another user's process.
         let port = free_port();
         fs::create_dir_all(dir.join("rbin")).unwrap();
         fs::create_dir_all(dir.join("rproc")).unwrap();
@@ -50,6 +53,10 @@ impl Fake {
             std::os::unix::fs::symlink(found, dir.join("rbin").join(tool)).unwrap();
         }
         write_exec(&dir.join("rbin/ps"), "#!/bin/sh\nexit 1\n");
+        write_exec(
+            &dir.join("rbin/readlink"),
+            "#!/bin/sh\n[ -f \"$1\" ] || exit 1\nexec /bin/cat \"$1\"\n",
+        );
         write_exec(
             &dir.join("bin/ssh"),
             &format!(
@@ -66,13 +73,15 @@ impl Fake {
             ),
         );
         // Like the real lsof: COMMAND is cut to 9 characters unless `+c 0` asks for all of it. Its pid is in `lpid`,
-        // which `local_pid` writes, or else one no process has, so the name rule keeps COMMAND.
+        // which `local_pid` writes, or else one no process has, so the name rule keeps COMMAND. Asked for a cwd, it
+        // prints `lcwd` as lsof's NAME field when that file exists, and otherwise runs the real lsof.
         fs::write(dir.join("lpid"), "2147483646").unwrap();
         write_exec(
             &dir.join("bin/lsof"),
             &format!(
-                "#!/bin/sh\ncase \" $* \" in *\" -iTCP:\"*|*\" -p \"*) exit 1 ;; esac\nname=com.docke\ncase \" $* \" in *\" +c 0 \"*) name=com.docker.backend ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name $(/bin/cat '{lpid}') someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)\"\n",
-                lpid = dir.join("lpid").display()
+                "#!/bin/sh\ncase \" $* \" in *\" -d cwd \"*)\n  [ -f '{lcwd}' ] || exec /usr/sbin/lsof \"$@\"\n  printf 'p%s\\nfcwd\\nn%s\\n' \"$(/bin/cat '{lpid}')\" \"$(/bin/cat '{lcwd}')\"; exit 0 ;;\nesac\ncase \" $* \" in *\" -iTCP:\"*|*\" -p \"*) exit 1 ;; esac\nname=com.docke\ncase \" $* \" in *\" +c 0 \"*) name=com.docker.backend ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name $(/bin/cat '{lpid}') someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)\"\n",
+                lpid = dir.join("lpid").display(),
+                lcwd = dir.join("lcwd").display()
             ),
         );
         Fake { dir, port }
@@ -97,6 +106,29 @@ impl Fake {
         let mut cmdline = argv.join("\0");
         cmdline.push('\0');
         fs::write(dir.join("cmdline"), cmdline).unwrap();
+    }
+
+    /// The remote's process 2211 runs in `path`, as `readlink /proc/2211/cwd` prints it; `None` when it may not be
+    /// read (another user's process).
+    fn remote_cwd(&self, path: Option<&str>) {
+        let dir = self.dir.join("rproc/2211");
+        fs::create_dir_all(&dir).unwrap();
+        match path {
+            Some(path) => fs::write(dir.join("cwd"), format!("{path}\n")).unwrap(),
+            None => {
+                let _ = fs::remove_file(dir.join("cwd"));
+            }
+        }
+    }
+
+    /// A remote without /proc: its `lsof -d cwd` prints `name` as its NAME field, escaped as lsof escapes it.
+    fn remote_lsof_cwd(&self, name: &str) {
+        fs::write(self.dir.join("rcwd"), name).unwrap();
+    }
+
+    /// This Mac's `lsof -d cwd` prints `name` as its NAME field instead of asking the real lsof.
+    fn local_lsof_cwd(&self, name: &str) {
+        fs::write(self.dir.join("lcwd"), name).unwrap();
     }
 
     /// What the remote script printed: all that left the remote host.
@@ -129,8 +161,9 @@ impl Fake {
         write_exec(
             &self.dir.join("rbin/lsof"),
             &format!(
-                "#!/bin/sh\nname={short}\ncase \" $* \" in *\" +c 0 \"*) name={name} ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{} (LISTEN)\"\n",
-                self.port
+                "#!/bin/sh\ncase \" $* \" in *\" -d cwd \"*)\n  [ -f '{rcwd}' ] || exit 1\n  printf 'p2211\\nfcwd\\nn%s\\n' \"$(/bin/cat '{rcwd}')\"; exit 0 ;;\nesac\nname={short}\ncase \" $* \" in *\" +c 0 \"*) name={name} ;; esac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho \"$name 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{} (LISTEN)\"\n",
+                self.port,
+                rcwd = self.dir.join("rcwd").display()
             ),
         );
     }
@@ -523,4 +556,298 @@ fn this_mac_names_an_interpreters_script_the_same_way() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(doc["port"]["process"], "watcher.pl", "{doc}");
+}
+
+// The working directory (ruling 1284). Every path here is invented.
+
+/// `add devbox` with a `node server.js` listener whose cwd is `path` (`None`: unreadable); returns the add's port row,
+/// what was saved, and what crossed.
+fn remote_cwd(name: &str, path: Option<&str>) -> (Value, Value, String) {
+    let fake = Fake::new(name);
+    fake.remote_listener(Some("node"));
+    fake.remote_process("node", &["node", "server.js"]);
+    fake.remote_cwd(path);
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    (doc["port"].clone(), fake.saved(), fake.crossed())
+}
+
+#[test]
+fn a_state_file_from_before_lists_cwd_as_null() {
+    let fake = Fake::new("old-cwd");
+    fake.forward(r#","process":"node","listening":true"#);
+    let port = fake.listed();
+    assert_eq!(port.get("cwd"), Some(&Value::Null), "{port}");
+}
+
+#[test]
+fn list_sends_the_saved_cwd_and_never_a_pid_argv_or_env() {
+    let fake = Fake::new("list-cwd");
+    fake.forward(r#","process":"node","listening":true,"cwd":"/home/dev/shop""#);
+    let port = fake.listed();
+    assert_eq!(port["cwd"], "/home/dev/shop", "{port}");
+    assert_eq!(port["pid"], Value::Null, "{port}");
+    for key in ["argv", "args", "cmdline", "command", "env", "environ"] {
+        assert!(port.get(key).is_none(), "{key} in {port}");
+    }
+
+    // A saved value the guard refuses is never sent.
+    fake.forward(r#","process":"node","listening":true,"cwd":"shop""#);
+    assert_eq!(fake.listed()["cwd"], Value::Null);
+}
+
+#[test]
+fn add_saves_the_listeners_cwd_with_spaces_and_unicode_whole() {
+    let path = "/home/dev/my shop/café-ü 東京";
+    let (port, saved, _) = remote_cwd("cwd-add", Some(path));
+    assert_eq!(port["cwd"], path, "{port}");
+    assert_eq!(saved["cwd"], path, "{saved}");
+    assert_eq!(port["process"], "server.js", "{port}");
+}
+
+#[test]
+fn a_cwd_the_remote_may_not_read_is_null_and_the_process_still_named() {
+    let (port, saved, _) = remote_cwd("cwd-unreadable", None);
+    assert_eq!(port.get("cwd"), Some(&Value::Null), "{port}");
+    assert!(saved.get("cwd").is_none_or(Value::is_null), "{saved}");
+    assert_eq!(port["process"], "server.js", "{port}");
+}
+
+#[test]
+fn the_guard_sends_null_for_a_relative_long_or_control_character_path() {
+    let at_limit = format!("/{}", "é".repeat(1023));
+    let (port, _, _) = remote_cwd("cwd-1024", Some(&at_limit));
+    assert_eq!(
+        port["cwd"],
+        at_limit.as_str(),
+        "1024 characters, 2047 bytes, is allowed"
+    );
+
+    let over = format!("/{}", "é".repeat(1024));
+    for (i, path) in [
+        "relative/dir",
+        "~/shop",
+        over.as_str(),
+        "/home/dev/a\tb",
+        "/home/dev/\u{1b}[31mred",
+        "/home/dev/\u{7f}x",
+        "/home/dev/\u{85}x",
+        "/home/dev/\u{202e}gpj.exe",
+        "/home/dev/zero\u{200b}width",
+        "/home/dev/\u{feff}bom",
+        "/home/dev/bad\u{fffd}utf8",
+        "/home/dev/gone (deleted)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (port, saved, _) = remote_cwd(&format!("cwd-bad-{i}"), Some(path));
+        assert_eq!(port["cwd"], Value::Null, "{path:?}: {port}");
+        assert!(
+            saved.get("cwd").is_none_or(Value::is_null),
+            "{path:?}: {saved}"
+        );
+        assert_eq!(port["listening"], true, "{path:?}: {port}");
+    }
+}
+
+#[test]
+fn a_newline_in_a_cwd_forges_no_line_and_is_null() {
+    let path = "/home/dev/x\nherdr-portal-name 2211 pwn\nLISTEN 0 4096 127.0.0.1:1 0.0.0.0:*";
+    let (port, _, crossed) = remote_cwd("cwd-newline", Some(path));
+    assert_eq!(port["cwd"], Value::Null, "{port}");
+    assert_eq!(port["process"], "server.js", "{port}");
+    assert!(!crossed.contains("pwn"), "{crossed}");
+}
+
+#[test]
+fn a_listener_line_inside_a_cwd_makes_no_listener() {
+    // Nothing listens on the forward's port; another port's process runs in a folder named like an ss line for it.
+    let fake = Fake::new("cwd-forged");
+    let other = free_port();
+    fake.remote_ss(&format!(
+        "LISTEN 0 4096 127.0.0.1:{other} 0.0.0.0:* users:((\"node\",pid=2211,fd=23))\n"
+    ));
+    fake.remote_process("node", &["node", "server.js"]);
+    fake.remote_cwd(Some(&format!(
+        "/home/dev/LISTEN 0 4096 127.0.0.1:{} 0.0.0.0:* users:((\"evil\",pid=7,fd=1))",
+        fake.port
+    )));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["listening"], false, "{doc}");
+    assert_eq!(doc["port"]["process"], Value::Null, "{doc}");
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+}
+
+#[test]
+fn a_watch_pass_refreshes_the_cwd_then_clears_it() {
+    let fake = Fake::new("cwd-tick");
+    fake.auto_on();
+    fake.forward(r#","process":"node","listening":true,"cwd":"/home/dev/old""#);
+    fake.remote_listener(Some("node"));
+    fake.remote_process("node", &["node", "server.js"]);
+
+    fake.remote_cwd(Some("/home/dev/new"));
+    fake.run(&["watch", "--once", "--json"]);
+    assert_eq!(fake.saved()["cwd"], "/home/dev/new");
+
+    // Still listening, but the folder can't be read now: no stale path.
+    fake.remote_cwd(None);
+    fake.run(&["watch", "--once", "--json"]);
+    let saved = fake.saved();
+    assert!(saved.get("cwd").is_none_or(Value::is_null), "{saved}");
+    assert_eq!(saved["listening"], true, "{saved}");
+
+    fake.remote_cwd(Some("/home/dev/new"));
+    fake.run(&["watch", "--once", "--json"]);
+    assert_eq!(fake.saved()["cwd"], "/home/dev/new");
+    fake.remote_listener(None);
+    fake.run(&["watch", "--once", "--json"]);
+    let saved = fake.saved();
+    assert!(saved.get("cwd").is_none_or(Value::is_null), "{saved}");
+    assert_eq!(saved["listening"], false, "{saved}");
+    assert_eq!(fake.listed()["cwd"], Value::Null);
+}
+
+#[test]
+fn a_remote_without_proc_reads_the_cwd_through_lsof_and_undoes_its_escapes() {
+    // The remote checks that the folder is still there, so these folders exist. The fake's own folder is plain ASCII.
+    let fake = Fake::new("cwd-remote-lsof");
+    fake.remote_lsof_only("uvicorn-worker");
+    let dir = fake.dir.join("café shop\\x");
+    fs::create_dir_all(&dir).unwrap();
+    fake.remote_lsof_cwd(&format!(r"{}/caf\xc3\xa9 shop\\x", fake.dir.display()));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], dir.to_str().unwrap(), "{doc}");
+
+    // lsof writes a control character as `\n` or `^A`: null, never the escaped text.
+    for (i, (real, name)) in [("a\nb", r"a\nb"), ("a^Ab", "a^Ab")]
+        .into_iter()
+        .enumerate()
+    {
+        let fake = Fake::new(&format!("cwd-remote-lsof-{i}"));
+        fake.remote_lsof_only("uvicorn-worker");
+        fs::create_dir_all(fake.dir.join(real)).unwrap();
+        fake.remote_lsof_cwd(&format!("{}/{name}", fake.dir.display()));
+        let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+        assert_eq!(doc["port"]["cwd"], Value::Null, "{name:?}: {doc}");
+        assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
+    }
+}
+
+#[test]
+fn this_mac_reads_its_listeners_cwd() {
+    let fake = Fake::new("cwd-local-fake");
+    let dir = fake.dir.join("café shop");
+    fs::create_dir_all(&dir).unwrap();
+    fake.local_lsof_cwd(&format!(r"{}/caf\xc3\xa9 shop", fake.dir.display()));
+    let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], dir.to_str().unwrap(), "{doc}");
+    assert_eq!(fake.saved()["cwd"], dir.to_str().unwrap());
+}
+
+#[test]
+fn this_mac_sends_null_for_a_removed_folder() {
+    // macOS lsof prints a removed cwd as its old path, with no " (deleted)".
+    let fake = Fake::new("cwd-local-gone");
+    let dir = fake.dir.join("gone");
+    fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    fake.local_pid(child.id());
+    fs::remove_dir(&dir).unwrap();
+    let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+}
+
+#[test]
+fn a_remote_without_proc_sends_null_for_a_removed_folder() {
+    let fake = Fake::new("cwd-remote-gone");
+    fake.remote_lsof_only("uvicorn-worker");
+    fake.remote_lsof_cwd(&format!("{}/gone", fake.dir.display()));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+    assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
+    assert!(!fake.crossed().contains("/gone"), "{}", fake.crossed());
+}
+
+#[test]
+fn a_raw_control_character_in_lsofs_name_never_crosses() {
+    let fake = Fake::new("cwd-remote-tab");
+    fake.remote_lsof_only("uvicorn-worker");
+    fs::create_dir_all(fake.dir.join("a\tb")).unwrap();
+    fake.remote_lsof_cwd(&format!("{}/a\tb", fake.dir.display()));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+    assert!(!fake.crossed().contains('\t'), "{:?}", fake.crossed());
+}
+
+#[test]
+fn a_remote_without_proc_reads_every_cwd_in_one_lsof_run() {
+    let fake = Fake::new("cwd-remote-batch");
+    let _ = fs::remove_file(fake.dir.join("rbin/ss"));
+    let calls = fake.dir.join("lsof-calls");
+    write_exec(
+        &fake.dir.join("rbin/lsof"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \" $* \" in *\" -d cwd \"*)\n  printf 'p2211\\nfcwd\\nn%s\\np2212\\nfcwd\\nn%s\\n' '{dir}' '{dir}'; exit 0 ;;\nesac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho 'node 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)'\necho 'vite 2212 someone 24u IPv4 0x0 0t0 TCP 127.0.0.1:{other} (LISTEN)'\n",
+            calls = calls.display(),
+            dir = fake.dir.display(),
+            port = fake.port,
+            other = free_port(),
+        ),
+    );
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], fake.dir.to_str().unwrap(), "{doc}");
+    let calls = fs::read_to_string(calls).unwrap();
+    let cwd_calls: Vec<&str> = calls.lines().filter(|l| l.contains("-d cwd")).collect();
+    assert_eq!(cwd_calls.len(), 1, "{calls}");
+    assert!(cwd_calls[0].contains("-p 2211,2212"), "{calls}");
+}
+
+#[test]
+fn this_mac_reads_a_real_processs_cwd_through_lsof() {
+    let fake = Fake::new("cwd-local");
+    let dir = fake.dir.join("my dir/café ü");
+    fs::create_dir_all(&dir).unwrap();
+    let Ok(mut child) = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&dir)
+        .spawn()
+    else {
+        eprintln!("skipped: no /bin/sleep");
+        return;
+    };
+    fake.local_pid(child.id());
+    let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
+    let _ = child.kill();
+    let _ = child.wait();
+    if !Path::new("/usr/sbin/lsof").exists() {
+        eprintln!("skipped: no /usr/sbin/lsof");
+        return;
+    }
+    let want = fs::canonicalize(&dir).unwrap();
+    assert_eq!(doc["port"]["cwd"], want.to_str().unwrap(), "{doc}");
+}
+
+#[test]
+fn a_pid_lsof_would_reject_is_left_out_of_the_cwd_run() {
+    // Like the real lsof, the fake refuses the whole `-p` list when one entry isn't a number.
+    let fake = Fake::new("cwd-remote-badpid");
+    let _ = fs::remove_file(fake.dir.join("rbin/ss"));
+    write_exec(
+        &fake.dir.join("rbin/lsof"),
+        &format!(
+            "#!/bin/bash\ncase \" $* \" in *\" -d cwd \"*)\n  a=\"$*\"; list=${{a#*-p }}; list=${{list%% *}}\n  case $list in *[!0-9,]*) echo \"lsof: illegal process ID: $list\" >&2; exit 1 ;; esac\n  printf 'p2211\\nfcwd\\nn%s\\n' '{dir}'; exit 0 ;;\nesac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho 'node 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)'\necho 'odd x9 someone 24u IPv4 0x0 0t0 TCP 127.0.0.1:{other} (LISTEN)'\n",
+            dir = fake.dir.display(),
+            port = fake.port,
+            other = free_port(),
+        ),
+    );
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], fake.dir.to_str().unwrap(), "{doc}");
 }

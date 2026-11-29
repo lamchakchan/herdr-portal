@@ -201,6 +201,8 @@ pub(crate) fn forward_json(forward: &Forward, state: State) -> Value {
         // As of the portal's last scan of the machine; `list` itself never reaches it. No pid (ruling 958).
         "process": forward.process,
         "listening": forward.listening,
+        // The full path (ruling 1284), guarded again in case the state file was edited.
+        "cwd": forward.cwd.as_deref().and_then(clean_cwd),
         "pid": Value::Null,
     })
 }
@@ -228,6 +230,7 @@ pub(crate) fn scan_json(
         "agent_name": item.agent_name,
         "process": item.process,
         "listening": true,
+        "cwd": item.cwd,
         "pid": item.pid,
         // Fields from the first scan --json format, kept for existing callers.
         "port": item.port,
@@ -606,5 +609,12 @@ mod tests {
         assert_eq!(row["status"], json!("○"));
         assert_eq!(row["forwarded"], json!(false));
         assert_eq!(row["origin"], Value::Null);
+        assert_eq!(row["cwd"], Value::Null);
+        let item = WorkspacePort {
+            cwd: Some("/srv/web".into()),
+            ..item
+        };
+        let row = scan_json(&machine, &item, None, State::Available);
+        assert_eq!(row["cwd"], json!("/srv/web"));
     }
 }

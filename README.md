@@ -210,7 +210,7 @@ return `{"ok": true, "port": {...}}`. Every port has this shape:
   "workspace": "web", "workspace_id": "w3", "tab_id": "w3:t1", "pane_id": "w3:p2",
   "origin": "manual",
   "agent": "claude", "agent_name": null,
-  "process": "node", "listening": true, "pid": 4242
+  "process": "node", "listening": true, "cwd": "/home/dev/web", "pid": 4242
 }
 ```
 
@@ -245,6 +245,15 @@ that machine. `listening` is false when that scan found nothing on the remote
 port (and `process` is then null), and null when the forward has never been
 scanned, such as one saved by an older version. `scan` rows are always
 `listening`. `list` never sets `pid`.
+
+`cwd` is the working directory of the process listening on the remote port,
+the full path. It is the one path the API sends. The portal reads it on that
+host in the same scan, with no extra SSH connection: `/proc/<pid>/cwd` on
+Linux, `lsof -d cwd` elsewhere. It is saved and refreshed with `process`, so
+`list` has the same age of value. `cwd` is null when nothing listens, when the
+portal may not read the folder (another user's process), when the folder has
+since been removed, and when the path isn't absolute, is over 1024 characters
+or holds a control or format character, such as a newline or a bidi override.
 
 With `--json`, an error's `message` is fixed text for SSH and remote-command failures. It never quotes the SSH
 target, or ssh's or a remote command's stderr, which can name the user, the host or a home path. Without `--json`, the
