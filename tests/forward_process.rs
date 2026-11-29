@@ -614,9 +614,13 @@ fn a_cwd_the_remote_may_not_read_is_null_and_the_process_still_named() {
 
 #[test]
 fn the_guard_sends_null_for_a_relative_long_or_control_character_path() {
-    let at_limit = format!("/{}", "a".repeat(1023));
+    let at_limit = format!("/{}", "é".repeat(1023));
     let (port, _, _) = remote_cwd("cwd-1024", Some(&at_limit));
-    assert_eq!(port["cwd"], at_limit.as_str(), "1024 characters is allowed");
+    assert_eq!(
+        port["cwd"],
+        at_limit.as_str(),
+        "1024 characters, 2047 bytes, is allowed"
+    );
 
     let over = format!("/{}", "é".repeat(1024));
     for (i, path) in [
