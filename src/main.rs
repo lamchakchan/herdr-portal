@@ -1947,6 +1947,29 @@ LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))
     }
 
     #[test]
+    fn a_listener_whose_command_starts_like_the_scripts_lines_is_kept() {
+        let text = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+            herdr-portal-cwd 2211 you 23u IPv4 0xabc 0t0 TCP 127.0.0.1:4242 (LISTEN)\n\
+            herdr-portal-name 2212 you 23u IPv4 0xabc 0t0 TCP 127.0.0.1:4243 (LISTEN)\n\
+            herdr-portal-name 2211 uvicorn\n\
+            herdr-portal-cwd 2211 /srv/app\n";
+        let mut listeners = parse_listeners(&listing(text));
+        assert_eq!(listeners.len(), 2, "{listeners:?}");
+        apply_names(text, &mut listeners);
+        apply_cwds(text, &mut listeners);
+        let first = listeners.iter().find(|l| l.port == 4242).unwrap();
+        assert_eq!(
+            (first.process.as_str(), first.cwd.as_deref()),
+            ("uvicorn", Some("/srv/app"))
+        );
+        let second = listeners.iter().find(|l| l.port == 4243).unwrap();
+        assert_eq!(
+            (second.process.as_str(), second.cwd.as_deref()),
+            ("herdr-portal-name", None)
+        );
+    }
+
+    #[test]
     fn a_scan_saves_the_cwd_and_clears_it_with_the_listener() {
         let rows = r#"[{"machine_id":"5b4e","label":"devbox","target":"t","remote_port":3000,"local_port":3000}]"#;
         let mut forward = serde_json::from_str::<Vec<Forward>>(rows)

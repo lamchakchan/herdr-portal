@@ -710,20 +710,24 @@ fn a_watch_pass_refreshes_the_cwd_then_clears_it() {
 
 #[test]
 fn a_remote_without_proc_reads_the_cwd_through_lsof_and_undoes_its_escapes() {
+    // The remote checks that the folder is still there, so these folders exist. The fake's own folder is plain ASCII.
     let fake = Fake::new("cwd-remote-lsof");
     fake.remote_lsof_only("uvicorn-worker");
-    fake.remote_lsof_cwd(r"/home/dev/caf\xc3\xa9 shop\\x");
+    let dir = fake.dir.join("café shop\\x");
+    fs::create_dir_all(&dir).unwrap();
+    fake.remote_lsof_cwd(&format!(r"{}/caf\xc3\xa9 shop\\x", fake.dir.display()));
     let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
-    assert_eq!(doc["port"]["cwd"], r"/home/dev/café shop\x", "{doc}");
+    assert_eq!(doc["port"]["cwd"], dir.to_str().unwrap(), "{doc}");
 
     // lsof writes a control character as `\n` or `^A`: null, never the escaped text.
-    for (i, name) in [r"/home/dev/a\nb", "/home/dev/a^Ab"]
+    for (i, (real, name)) in [("a\nb", r"a\nb"), ("a^Ab", "a^Ab")]
         .into_iter()
         .enumerate()
     {
         let fake = Fake::new(&format!("cwd-remote-lsof-{i}"));
         fake.remote_lsof_only("uvicorn-worker");
-        fake.remote_lsof_cwd(name);
+        fs::create_dir_all(fake.dir.join(real)).unwrap();
+        fake.remote_lsof_cwd(&format!("{}/{name}", fake.dir.display()));
         let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
         assert_eq!(doc["port"]["cwd"], Value::Null, "{name:?}: {doc}");
         assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
@@ -733,10 +737,76 @@ fn a_remote_without_proc_reads_the_cwd_through_lsof_and_undoes_its_escapes() {
 #[test]
 fn this_mac_reads_its_listeners_cwd() {
     let fake = Fake::new("cwd-local-fake");
-    fake.local_lsof_cwd(r"/Users/dev/caf\xc3\xa9 shop");
+    let dir = fake.dir.join("café shop");
+    fs::create_dir_all(&dir).unwrap();
+    fake.local_lsof_cwd(&format!(r"{}/caf\xc3\xa9 shop", fake.dir.display()));
     let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
-    assert_eq!(doc["port"]["cwd"], "/Users/dev/café shop", "{doc}");
-    assert_eq!(fake.saved()["cwd"], "/Users/dev/café shop");
+    assert_eq!(doc["port"]["cwd"], dir.to_str().unwrap(), "{doc}");
+    assert_eq!(fake.saved()["cwd"], dir.to_str().unwrap());
+}
+
+#[test]
+fn this_mac_sends_null_for_a_removed_folder() {
+    // macOS lsof prints a removed cwd as its old path, with no " (deleted)".
+    let fake = Fake::new("cwd-local-gone");
+    let dir = fake.dir.join("gone");
+    fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    fake.local_pid(child.id());
+    fs::remove_dir(&dir).unwrap();
+    let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+}
+
+#[test]
+fn a_remote_without_proc_sends_null_for_a_removed_folder() {
+    let fake = Fake::new("cwd-remote-gone");
+    fake.remote_lsof_only("uvicorn-worker");
+    fake.remote_lsof_cwd(&format!("{}/gone", fake.dir.display()));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+    assert_eq!(doc["port"]["process"], "uvicorn-worker", "{doc}");
+    assert!(!fake.crossed().contains("/gone"), "{}", fake.crossed());
+}
+
+#[test]
+fn a_raw_control_character_in_lsofs_name_never_crosses() {
+    let fake = Fake::new("cwd-remote-tab");
+    fake.remote_lsof_only("uvicorn-worker");
+    fs::create_dir_all(fake.dir.join("a\tb")).unwrap();
+    fake.remote_lsof_cwd(&format!("{}/a\tb", fake.dir.display()));
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], Value::Null, "{doc}");
+    assert!(!fake.crossed().contains('\t'), "{:?}", fake.crossed());
+}
+
+#[test]
+fn a_remote_without_proc_reads_every_cwd_in_one_lsof_run() {
+    let fake = Fake::new("cwd-remote-batch");
+    let _ = fs::remove_file(fake.dir.join("rbin/ss"));
+    let calls = fake.dir.join("lsof-calls");
+    write_exec(
+        &fake.dir.join("rbin/lsof"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> '{calls}'\ncase \" $* \" in *\" -d cwd \"*)\n  printf 'p2211\\nfcwd\\nn%s\\np2212\\nfcwd\\nn%s\\n' '{dir}' '{dir}'; exit 0 ;;\nesac\necho 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME'\necho 'node 2211 someone 23u IPv4 0x0 0t0 TCP 127.0.0.1:{port} (LISTEN)'\necho 'vite 2212 someone 24u IPv4 0x0 0t0 TCP 127.0.0.1:{other} (LISTEN)'\n",
+            calls = calls.display(),
+            dir = fake.dir.display(),
+            port = fake.port,
+            other = free_port(),
+        ),
+    );
+    let doc = fake.run(&["add", "devbox", &fake.port.to_string(), "--json"]);
+    assert_eq!(doc["port"]["cwd"], fake.dir.to_str().unwrap(), "{doc}");
+    let calls = fs::read_to_string(calls).unwrap();
+    let cwd_calls: Vec<&str> = calls.lines().filter(|l| l.contains("-d cwd")).collect();
+    assert_eq!(cwd_calls.len(), 1, "{calls}");
+    assert!(cwd_calls[0].contains("-p 2211,2212"), "{calls}");
 }
 
 #[test]
@@ -753,7 +823,6 @@ fn this_mac_reads_a_real_processs_cwd_through_lsof() {
         return;
     };
     fake.local_pid(child.id());
-    std::thread::sleep(std::time::Duration::from_millis(200));
     let doc = fake.run(&["add", "Local", &fake.port.to_string(), "--json"]);
     let _ = child.kill();
     let _ = child.wait();
