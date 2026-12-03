@@ -343,9 +343,9 @@ struct CachedPorts {
     loaded: bool,
 }
 
-fn port_row(machine: &Machine, port: &WorkspacePort) -> Result<String> {
+fn port_row(machine: &Machine, port: &WorkspacePort, seen: &mut Liveness) -> Result<String> {
     let saved = existing_forward(machine, port.port)?;
-    let symbol = forward_symbol(saved.as_ref())?;
+    let symbol = forward_symbol(seen, saved.as_ref())?;
     let local = saved.as_ref().map_or(port.port, |f| f.local_port);
     Ok(format!(
         "{symbol} {}  {}{}",
@@ -371,9 +371,10 @@ fn refresh_ports(
             || (p.workspace_id.is_empty() && p.workspace_label == workspace.1)
     })
     .collect::<Vec<_>>();
+    let mut seen = Liveness::default();
     let rows = ports
         .iter()
-        .map(|p| port_row(machine, p))
+        .map(|p| port_row(machine, p, &mut seen))
         .collect::<Result<Vec<_>>>()?;
     cache.selected = selected_port
         .and_then(|port| ports.iter().position(|p| p.port == port))
@@ -423,7 +424,8 @@ fn show_ports(
             Action::Toggle(i) => {
                 draw(&title, &cache.rows, cache.selected, "Updating forward…", "")?;
                 notice = toggle(machine, &cache.ports[i]).unwrap_or_else(|e| format!("{e:#}"));
-                match port_row(machine, &cache.ports[i]) {
+                // A fresh check: the toggle just started or stopped this forward.
+                match port_row(machine, &cache.ports[i], &mut Liveness::default()) {
                     Ok(row) => cache.rows[i] = row,
                     Err(e) => notice = format!("{e:#}"),
                 }
