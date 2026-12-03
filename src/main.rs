@@ -1376,17 +1376,36 @@ fn forward_alive(forward: &Forward) -> Result<bool> {
     Liveness::default().alive(forward)
 }
 
-/// What one command has learned of this Mac's SSH masters and their listeners. A command that checks many forwards
-/// keeps one, so it asks each machine's master once and reads each master's listeners once, however many forwards go
-/// to it: `list` ran `ssh -O check` and `lsof` for every forward, and 17 forwards to one machine took 12–16 s.
-#[derive(Default)]
+/// What one command has learned of this machine's SSH masters and their listeners. A command that checks many
+/// forwards keeps one, so it asks each machine's master once and reads each master's listeners once, however many
+/// forwards go to it: `list` ran `ssh -O check` and `lsof` for every forward, and 17 forwards to one machine took
+/// 12–16 s.
 struct Liveness {
     /// Each target's master pid, or `None` when no master answers.
     masters: HashMap<String, Option<u32>>,
-    /// Each master's TCP listeners, from `lsof`.
+    /// Each master's TCP listeners, from `lsof` (macOS, and Linux where it is installed).
     listeners: HashMap<u32, Vec<Listener>>,
-    /// Every TCP listener on this Mac, from `ss` where there is no `lsof`.
+    /// Every TCP listener on this machine, from one `ss` run: Linux without `lsof`.
     all: Option<Vec<Listener>>,
+    /// The `lsof` to run, or `None` to read `ss` instead.
+    lsof: Option<PathBuf>,
+    /// Runs a command; tests stand in for ssh, lsof and ss here.
+    run: Runner,
+}
+
+/// How `Liveness` runs a command: `run_cmd`, or a test's stand-in.
+type Runner = fn(&[&str], Option<&str>) -> Result<(i32, String, String)>;
+
+impl Default for Liveness {
+    fn default() -> Liveness {
+        Liveness {
+            masters: HashMap::new(),
+            listeners: HashMap::new(),
+            all: None,
+            lsof: lsof_path(),
+            run: run_cmd,
+        }
+    }
 }
 
 impl Liveness {
@@ -1412,7 +1431,7 @@ impl Liveness {
         let mut args = ssh_base(target)?;
         args.extend(["-O".into(), "check".into(), target.to_string()]);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (code, _, stderr) = run_cmd(&refs, None)?;
+        let (code, _, stderr) = (self.run)(&refs, None)?;
         let pid = if code == 0 {
             Some(
                 stderr
@@ -1436,9 +1455,9 @@ impl Liveness {
 
     /// The master's listeners: all of its TCP listeners in one `lsof` run, or this Mac's from one `ss` run.
     fn listeners_of(&mut self, pid: u32) -> Result<&[Listener]> {
-        let Some(lsof) = lsof_path() else {
+        let Some(lsof) = self.lsof.clone() else {
             if self.all.is_none() {
-                let (code, stdout, stderr) = run_cmd(&["ss", "-ltnpH"], None)?;
+                let (code, stdout, stderr) = (self.run)(&["ss", "-ltnpH"], None)?;
                 if code != 0 {
                     return Err(api::err_with(
                         "internal",
@@ -1453,7 +1472,7 @@ impl Liveness {
         let listeners = match self.listeners.entry(pid) {
             std::collections::hash_map::Entry::Occupied(seen) => seen.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
-                let (code, stdout, stderr) = run_cmd(
+                let (code, stdout, stderr) = (self.run)(
                     &[
                         path_str(&lsof)?,
                         "-nP",
@@ -1485,10 +1504,10 @@ fn owns_forward_listener(listeners: &[Listener], pid: u32, port: u16) -> bool {
     })
 }
 
-fn forward_symbol(forward: Option<&Forward>) -> Result<&'static str> {
+fn forward_symbol(seen: &mut Liveness, forward: Option<&Forward>) -> Result<&'static str> {
     match forward {
         None => Ok("○"),
-        Some(forward) if forward_alive(forward)? => Ok("●"),
+        Some(forward) if seen.alive(forward)? => Ok("●"),
         Some(_) => Ok("◐"),
     }
 }
@@ -1659,7 +1678,7 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn format_ports(machine: &Machine, ports: &[WorkspacePort]) -> Result<String> {
+fn format_ports(machine: &Machine, ports: &[WorkspacePort], seen: &mut Liveness) -> Result<String> {
     let mut lines = vec![format!("Machine: {}", machine.label)];
     if ports.is_empty() {
         lines.push("No listeners in this workspace, and no tracked forwards.".into());
@@ -1671,7 +1690,7 @@ fn format_ports(machine: &Machine, ports: &[WorkspacePort]) -> Result<String> {
     ));
     for (index, item) in ports.iter().enumerate() {
         let forward = existing_forward(machine, item.port)?;
-        let st = forward_symbol(forward.as_ref())?;
+        let st = forward_symbol(seen, forward.as_ref())?;
         let local_port = forward.as_ref().map_or(item.port, |f| f.local_port);
         let url = workspace_url(&item.workspace_label, local_port).replacen("http://", "", 1);
         lines.push(format!(
@@ -1725,7 +1744,8 @@ fn cmd_restore() -> Result<()> {
                 };
                 println!(
                     "{} {} -> {}",
-                    forward_symbol(Some(item))?,
+                    // A fresh check: restoring this forward may have just started its master.
+                    forward_symbol(&mut Liveness::default(), Some(item))?,
                     item.remote_port,
                     workspace_url(label, item.local_port)
                 );
@@ -1843,6 +1863,73 @@ fn parse_localhost_port(url: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Every command the stand-in runner was asked to run, joined by spaces.
+        static RAN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands in for ssh and ss on Linux: devbox's master is pid 4242, which holds 127.0.0.1:41001 and :41002; pid 777
+    /// holds :41003; no other machine has a master.
+    fn linux_without_lsof(args: &[&str], _: Option<&str>) -> Result<(i32, String, String)> {
+        RAN.with(|ran| ran.borrow_mut().push(args.join(" ")));
+        if args.ends_with(&["-O", "check", "someone@192.0.2.1"]) {
+            return Ok((0, String::new(), "Master running (pid=4242)\n".into()));
+        }
+        if args.contains(&"check") {
+            return Ok((
+                255,
+                String::new(),
+                "Control socket connect: No such file\n".into(),
+            ));
+        }
+        assert_eq!(args, ["ss", "-ltnpH"], "unexpected command");
+        Ok((
+            0,
+            "LISTEN 0 128 127.0.0.1:41001 0.0.0.0:* users:((\"ssh\",pid=4242,fd=5))\n\
+             LISTEN 0 128 127.0.0.1:41002 0.0.0.0:* users:((\"ssh\",pid=4242,fd=6))\n\
+             LISTEN 0 128 127.0.0.1:41003 0.0.0.0:* users:((\"node\",pid=777,fd=9))\n"
+                .into(),
+            String::new(),
+        ))
+    }
+
+    #[test]
+    fn without_lsof_one_ss_run_serves_every_forward_and_each_master_is_checked_once() {
+        RAN.with(|ran| ran.borrow_mut().clear());
+        let mut seen = Liveness {
+            lsof: None,
+            run: linux_without_lsof,
+            ..Liveness::default()
+        };
+        let forward = |target: &str, port: u16| -> Forward {
+            serde_json::from_value(
+                json!({"machine_id": "5b4e", "label": "devbox", "target": target,
+                "remote_port": port, "local_port": port}),
+            )
+            .unwrap()
+        };
+        let up = "someone@192.0.2.1";
+        let down = "someone@192.0.2.3";
+        let states: Vec<bool> = [
+            forward(up, 41001),
+            forward(up, 41002),
+            forward(up, 41003),
+            forward(down, 41001),
+            forward(up, 41004),
+            forward(down, 41002),
+        ]
+        .iter()
+        .map(|f| seen.alive(f).unwrap())
+        .collect();
+        assert_eq!(states, [true, true, false, false, false, false]);
+        let ran = RAN.with(|ran| ran.borrow().clone());
+        let count = |needle: &str| ran.iter().filter(|c| c.ends_with(needle)).count();
+        assert_eq!(count(&format!("-O check {up}")), 1, "{ran:#?}");
+        assert_eq!(count(&format!("-O check {down}")), 1, "{ran:#?}");
+        assert_eq!(count("ss -ltnpH"), 1, "{ran:#?}");
+        assert_eq!(ran.len(), 3, "{ran:#?}");
+    }
 
     #[test]
     fn lsof_comes_from_path_first_then_the_system_path() {
