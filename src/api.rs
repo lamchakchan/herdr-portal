@@ -287,11 +287,12 @@ pub(crate) fn cmd_scan(args: &[String], json_out: bool) -> Result<()> {
     });
     let mut rows = Vec::new();
     let mut kept = Vec::new();
+    let mut seen = Liveness::default();
     for item in filtered {
         let forward = existing_forward(&machine, item.port)?;
         let state = match &forward {
             None => State::Available,
-            Some(forward) => forward_state(forward)?,
+            Some(forward) => forward_state_in(&mut seen, forward)?,
         };
         if want_state.is_some_and(|want| want != state) {
             continue;
@@ -302,7 +303,7 @@ pub(crate) fn cmd_scan(args: &[String], json_out: bool) -> Result<()> {
     if json_out {
         return print_json(&json!({"ok": true, "machine": machine.label, "ports": rows}));
     }
-    println!("{}", format_ports(&machine, &kept)?);
+    println!("{}", format_ports(&machine, &kept, &mut seen)?);
     Ok(())
 }
 

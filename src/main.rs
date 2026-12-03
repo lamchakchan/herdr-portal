@@ -1484,10 +1484,10 @@ fn owns_forward_listener(listeners: &[Listener], pid: u32, port: u16) -> bool {
     })
 }
 
-fn forward_symbol(forward: Option<&Forward>) -> Result<&'static str> {
+fn forward_symbol(seen: &mut Liveness, forward: Option<&Forward>) -> Result<&'static str> {
     match forward {
         None => Ok("○"),
-        Some(forward) if forward_alive(forward)? => Ok("●"),
+        Some(forward) if seen.alive(forward)? => Ok("●"),
         Some(_) => Ok("◐"),
     }
 }
@@ -1658,7 +1658,7 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn format_ports(machine: &Machine, ports: &[WorkspacePort]) -> Result<String> {
+fn format_ports(machine: &Machine, ports: &[WorkspacePort], seen: &mut Liveness) -> Result<String> {
     let mut lines = vec![format!("Machine: {}", machine.label)];
     if ports.is_empty() {
         lines.push("No listeners in this workspace, and no tracked forwards.".into());
@@ -1670,7 +1670,7 @@ fn format_ports(machine: &Machine, ports: &[WorkspacePort]) -> Result<String> {
     ));
     for (index, item) in ports.iter().enumerate() {
         let forward = existing_forward(machine, item.port)?;
-        let st = forward_symbol(forward.as_ref())?;
+        let st = forward_symbol(seen, forward.as_ref())?;
         let local_port = forward.as_ref().map_or(item.port, |f| f.local_port);
         let url = workspace_url(&item.workspace_label, local_port).replacen("http://", "", 1);
         lines.push(format!(
@@ -1724,7 +1724,8 @@ fn cmd_restore() -> Result<()> {
                 };
                 println!(
                     "{} {} -> {}",
-                    forward_symbol(Some(item))?,
+                    // A fresh check: restoring this forward may have just started its master.
+                    forward_symbol(&mut Liveness::default(), Some(item))?,
                     item.remote_port,
                     workspace_url(label, item.local_port)
                 );
