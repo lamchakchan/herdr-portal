@@ -1075,7 +1075,8 @@ fn scan_listeners(machine: &Machine) -> Result<Vec<Listener>> {
         } else {
             run_cmd(&["ss", "-ltnpH"], None)?
         };
-        if code != 0 {
+        // lsof finds nothing, prints nothing and exits 1 when nothing listens: no listeners, not a failure.
+        if code != 0 && !(code == 1 && stdout.is_empty() && stderr.is_empty()) {
             return Err(api::err_with("internal", LISTENERS_FAILED, stderr.trim()));
         }
         let mut listeners = parse_listeners(&stdout);
