@@ -15,6 +15,11 @@ fn write_exec(path: &Path, text: &str) {
 
 /// `scan Local --json` with an lsof that exits `code`, printing `stderr`; its success and stdout.
 fn scan_local(name: &str, code: i32, stderr: &str) -> (bool, String) {
+    scan_local_printing(name, code, "", stderr)
+}
+
+/// `scan Local --json` with an lsof that exits `code`, printing `stdout` and `stderr`; its success and stdout.
+fn scan_local_printing(name: &str, code: i32, stdout: &str, stderr: &str) -> (bool, String) {
     let dir = std::env::temp_dir().join(format!("hp-empty-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     for sub in ["bin", "state", "cfg"] {
@@ -22,7 +27,7 @@ fn scan_local(name: &str, code: i32, stderr: &str) -> (bool, String) {
     }
     write_exec(
         &dir.join("bin/lsof"),
-        &format!("#!/bin/sh\nprintf '%s' '{stderr}' >&2\nexit {code}\n"),
+        &format!("#!/bin/sh\nprintf '%s' '{stdout}'\nprintf '%s' '{stderr}' >&2\nexit {code}\n"),
     );
     write_exec(
         &dir.join("bin/herdr"),
@@ -60,6 +65,33 @@ fn a_mac_with_no_tcp_listener_scans_as_no_ports() {
 #[test]
 fn an_lsof_that_exits_1_saying_why_is_still_a_failed_scan() {
     let (ok, out) = scan_local("err", 1, "lsof: status error");
+    assert!(!ok, "{out}");
+    let doc: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!(
+        doc["error"]["message"], "Could not list the listening ports.",
+        "{out}"
+    );
+}
+
+#[test]
+fn an_lsof_that_exits_1_printing_listings_is_still_a_failed_scan() {
+    let (ok, out) = scan_local_printing(
+        "out",
+        1,
+        "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nnode 777 someone 9u IPv4 0x0 0t0 TCP 127.0.0.1:3000 (LISTEN)\n",
+        "",
+    );
+    assert!(!ok, "{out}");
+    let doc: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
+    assert_eq!(
+        doc["error"]["message"], "Could not list the listening ports.",
+        "{out}"
+    );
+}
+
+#[test]
+fn an_lsof_that_exits_2_silently_is_still_a_failed_scan() {
+    let (ok, out) = scan_local("two", 2, "");
     assert!(!ok, "{out}");
     let doc: Value = serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("not JSON: {out}"));
     assert_eq!(
