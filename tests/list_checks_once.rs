@@ -69,7 +69,10 @@ impl Fake {
     fn listed(&self, args: &[&str]) -> Vec<(u64, String)> {
         let out = Command::new(env!("CARGO_BIN_EXE_herdr-portal"))
             .args(args)
-            .env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
+            )
             .env("HOME", &self.dir)
             .env("HERDR_PLUGIN_STATE_DIR", self.dir.join("state"))
             .env("HERDR_PLUGIN_CONFIG_DIR", self.dir.join("cfg"))
@@ -110,7 +113,10 @@ impl Fake {
     }
 
     fn lsof_runs(&self) -> usize {
-        self.calls().iter().filter(|c| c.starts_with("lsof ")).count()
+        self.calls()
+            .iter()
+            .filter(|c| c.starts_with("lsof "))
+            .count()
     }
 }
 
@@ -133,7 +139,13 @@ fn states(rows: &[(u64, &str)]) -> Vec<(u64, String)> {
 fn many_forwards_to_one_machine_check_its_master_once_and_read_its_listeners_once() {
     let fake = Fake::new("one");
     // Two the master holds, one another process holds, and two nobody holds.
-    fake.forwards(&[(UP, 41001), (UP, 41002), (UP, 41003), (UP, 41004), (UP, 41005)]);
+    fake.forwards(&[
+        (UP, 41001),
+        (UP, 41002),
+        (UP, 41003),
+        (UP, 41004),
+        (UP, 41005),
+    ]);
     assert_eq!(
         fake.listed(&["list", "--json"]),
         states(&[
@@ -178,7 +190,10 @@ fn each_machine_is_checked_once_and_a_machine_with_no_master_needs_no_listener_r
     assert_eq!(fake.checks(UP2), 1, "{:#?}", fake.calls());
     assert_eq!(fake.checks(DOWN), 1, "{:#?}", fake.calls());
     assert_eq!(
-        fake.calls().iter().filter(|c| c.starts_with("ssh ")).count(),
+        fake.calls()
+            .iter()
+            .filter(|c| c.starts_with("ssh "))
+            .count(),
         3,
         "{:#?}",
         fake.calls()
