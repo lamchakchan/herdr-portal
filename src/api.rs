@@ -103,7 +103,12 @@ impl State {
 }
 
 fn forward_state(forward: &Forward) -> Result<State> {
-    Ok(if forward_alive(forward)? {
+    forward_state_in(&mut Liveness::default(), forward)
+}
+
+/// `forward`'s state, asking only what `seen` doesn't already know.
+fn forward_state_in(seen: &mut Liveness, forward: &Forward) -> Result<State> {
+    Ok(if seen.alive(forward)? {
         State::Active
     } else {
         State::Inactive
@@ -321,8 +326,9 @@ pub(crate) fn cmd_list(args: &[String], json_out: bool) -> Result<()> {
         ));
     }
     let mut rows = Vec::new();
+    let mut seen = Liveness::default();
     for forward in load_forwards()? {
-        let state = forward_state(&forward)?;
+        let state = forward_state_in(&mut seen, &forward)?;
         if want_state.is_none_or(|want| want == state) {
             rows.push((forward, state));
         }

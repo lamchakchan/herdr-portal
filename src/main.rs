@@ -1372,61 +1372,110 @@ fn existing_forward(machine: &Machine, remote_port: u16) -> Result<Option<Forwar
 }
 
 fn forward_alive(forward: &Forward) -> Result<bool> {
-    if forward.target.is_empty() {
-        return Ok(false);
+    Liveness::default().alive(forward)
+}
+
+/// What one command has learned of this Mac's SSH masters and their listeners. A command that checks many forwards
+/// keeps one, so it asks each machine's master once and reads each master's listeners once, however many forwards go
+/// to it: `list` ran `ssh -O check` and `lsof` for every forward, and 17 forwards to one machine took 12–16 s.
+#[derive(Default)]
+struct Liveness {
+    /// Each target's master pid, or `None` when no master answers.
+    masters: HashMap<String, Option<u32>>,
+    /// Each master's TCP listeners, from `lsof`.
+    listeners: HashMap<u32, Vec<Listener>>,
+    /// Every TCP listener on this Mac, from `ss` where there is no `lsof`.
+    all: Option<Vec<Listener>>,
+}
+
+impl Liveness {
+    fn alive(&mut self, forward: &Forward) -> Result<bool> {
+        if forward.target.is_empty() {
+            return Ok(false);
+        }
+        let Some(pid) = self.master_pid(&forward.target)? else {
+            return Ok(false);
+        };
+        // A busy port alone is insufficient: it must belong to this SSH master.
+        Ok(owns_forward_listener(
+            self.listeners_of(pid)?,
+            pid,
+            forward.local_port,
+        ))
     }
-    let mut args = ssh_base(&forward.target)?;
-    args.extend(["-O".into(), "check".into(), forward.target.clone()]);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, _, stderr) = run_cmd(&refs, None)?;
-    if code != 0 {
-        return Ok(false);
-    }
-    let pid = stderr
-        .split_once("Master running (pid=")
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .and_then(|(pid, _)| pid.parse::<u32>().ok())
-        .ok_or_else(|| {
-            api::err_with(
-                "internal",
-                MASTER_UNREADABLE,
-                format!("Cannot read SSH master PID: {}", stderr.trim()),
+
+    fn master_pid(&mut self, target: &str) -> Result<Option<u32>> {
+        if let Some(pid) = self.masters.get(target) {
+            return Ok(*pid);
+        }
+        let mut args = ssh_base(target)?;
+        args.extend(["-O".into(), "check".into(), target.to_string()]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, _, stderr) = run_cmd(&refs, None)?;
+        let pid = if code == 0 {
+            Some(
+                stderr
+                    .split_once("Master running (pid=")
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        api::err_with(
+                            "internal",
+                            MASTER_UNREADABLE,
+                            format!("Cannot read SSH master PID: {}", stderr.trim()),
+                        )
+                    })?,
             )
-        })?;
-    // A busy port alone is insufficient: it must belong to this SSH master.
-    let listeners = if let Some(lsof) = lsof_path() {
-        let (code, stdout, stderr) = run_cmd(
-            &[
-                path_str(&lsof)?,
-                "-nP",
-                "-a",
-                "-p",
-                &pid.to_string(),
-                &format!("-iTCP:{}", forward.local_port),
-                "-sTCP:LISTEN",
-            ],
-            None,
-        )?;
-        if code != 0 && !(code == 1 && stdout.is_empty() && stderr.is_empty()) {
-            return Err(api::err_with(
-                "internal",
-                LISTENERS_FAILED,
-                format!("Cannot inspect SSH listeners: {}", stderr.trim()),
-            ));
-        }
-        parse_lsof(&stdout)
-    } else {
-        let (code, stdout, stderr) = run_cmd(&["ss", "-ltnpH"], None)?;
-        if code != 0 {
-            return Err(api::err_with(
-                "internal",
-                LISTENERS_FAILED,
-                format!("Cannot inspect SSH listeners: {}", stderr.trim()),
-            ));
-        }
-        parse_ss(&stdout)
-    };
-    Ok(owns_forward_listener(&listeners, pid, forward.local_port))
+        } else {
+            None
+        };
+        self.masters.insert(target.to_string(), pid);
+        Ok(pid)
+    }
+
+    /// The master's listeners: all of its TCP listeners in one `lsof` run, or this Mac's from one `ss` run.
+    fn listeners_of(&mut self, pid: u32) -> Result<&[Listener]> {
+        let Some(lsof) = lsof_path() else {
+            if self.all.is_none() {
+                let (code, stdout, stderr) = run_cmd(&["ss", "-ltnpH"], None)?;
+                if code != 0 {
+                    return Err(api::err_with(
+                        "internal",
+                        LISTENERS_FAILED,
+                        format!("Cannot inspect SSH listeners: {}", stderr.trim()),
+                    ));
+                }
+                self.all = Some(parse_ss(&stdout));
+            }
+            return Ok(self.all.as_deref().unwrap_or_default());
+        };
+        let listeners = match self.listeners.entry(pid) {
+            std::collections::hash_map::Entry::Occupied(seen) => seen.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let (code, stdout, stderr) = run_cmd(
+                    &[
+                        path_str(&lsof)?,
+                        "-nP",
+                        "-a",
+                        "-p",
+                        &pid.to_string(),
+                        "-iTCP",
+                        "-sTCP:LISTEN",
+                    ],
+                    None,
+                )?;
+                if code != 0 && !(code == 1 && stdout.is_empty() && stderr.is_empty()) {
+                    return Err(api::err_with(
+                        "internal",
+                        LISTENERS_FAILED,
+                        format!("Cannot inspect SSH listeners: {}", stderr.trim()),
+                    ));
+                }
+                slot.insert(parse_lsof(&stdout))
+            }
+        };
+        Ok(listeners)
+    }
 }
 
 fn owns_forward_listener(listeners: &[Listener], pid: u32, port: u16) -> bool {
